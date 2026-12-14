@@ -1,6 +1,6 @@
 # Third-party notices for FlClashZT
 
-Reviewed 2026-12-14 for local Android arm64 source preparation. The integration modifies FlClash's Android VPN, network settings and Go tunnel handling to use ZeroTier alongside Mihomo. The table identifies the source revisions used by the build. The notices here cover the principal source inputs and selected embedded components. An APK needs a separate review of what it actually ships.
+Reviewed 2026-12-15 for the pinned Android arm64 integration. The integration modifies FlClash's Android VPN, network settings and Go tunnel handling to use ZeroTier alongside Mihomo. The table identifies the source revisions used by the build. The notices here cover the principal source inputs and selected embedded components. An APK needs a separate review of what it actually ships.
 
 | Source | Revision | Terms |
 | --- | --- | --- |
@@ -23,10 +23,28 @@ The frame delivery change in `node/Switch.cpp` and any LAN diagnostics changes t
 
 FlClash includes [wifi_ssid](licenses/wifi_ssid.txt) and [Cargokit](licenses/Cargokit.txt). The local plugin license files for `proxy`, `rust_api` and `window_ext` contain placeholders. Check applicable project and component terms for each shipped plugin.
 
-Resolve these asset questions before distributing an APK or an assembled tree containing the assets.
+### Packaged notices and fonts
 
-- The bundled `assets/data/ASN.mmdb` identifies itself as GeoLite2-ASN. GeoLite data is created by [MaxMind](https://www.maxmind.com/). Verify provenance, redistribution rights, attribution and update requirements under the [applicable terms](https://www.maxmind.com/en/geolite/eula). Check the sources and permissions for `GEOIP.dat`, `GEOIP.metadb` and `GEOSITE.dat` separately. Configured update URLs do not identify the exact bundled files.
-- JetBrains Mono 2.304 is copyright 2020 The JetBrains Mono Project Authors. Include the copyright and [SIL OFL 1.1](https://github.com/JetBrains/JetBrainsMono/blob/master/OFL.txt) with the font. Verify the exact `Twemoji.Mozilla.ttf` build and include applicable [Twemoji artwork attribution](https://github.com/mozilla/twemoji-colr/blob/master/LICENSE.md). Confirm rights for `Icons.ttf`, images, avatars and branding.
+The generator copies the GPL and selected component notices into `assets/flclashzt-licenses/` and records their SHA-256 values in `sources.json`. Packaging and signing check their bytes and the two font hashes against the [reviewed inputs](tools/android/build_combined.py). See [asset credits](licenses/FlClashZT-assets.txt). These checks cover identity and attribution only.
+
+- `JetBrainsMono-Regular.ttf` matches the [v2.304 binary](https://github.com/JetBrains/JetBrainsMono/blob/v2.304/fonts/ttf/JetBrainsMono-Regular.ttf). Copyright 2020 The JetBrains Mono Project Authors. The package includes the [SIL OFL 1.1](licenses/JetBrainsMono-OFL.txt).
+- `Twemoji.Mozilla.ttf` matches [TwemojiCOLRv0.ttf from Emoji-COLRv0 vNov22](https://github.com/Emoji-COLRv0/Emoji-COLRv0/releases/tag/vNov22) byte for byte. The [tagged credits](https://github.com/Emoji-COLRv0/Emoji-COLRv0/blob/vNov22/README.md#twemoji) describe the Twemoji artwork under CC BY 4.0. The [current table](https://github.com/Emoji-COLRv0/Emoji-COLRv0#information-on-the-emoji-sets) lists CC BY-SA 4.0 for the font. Retain both references and confirm the grant for the converted font before distribution.
+
+### Data and other outstanding items
+
+The following SHA-256 values identify the uncompressed entries under `assets/flutter_assets/assets/data/` in the reviewed arm64 build. They match [FlClash's pinned files](https://github.com/concord-net/FlClash/tree/deba70d80d2af509171f9c6465de9d14719f0399/assets/data). The [last upstream change](https://github.com/concord-net/FlClash/commit/ed7868282a94ba8bd66e31f719349ba12fb16e50) and configured update URLs do not establish redistribution rights.
+
+| File | SHA-256 | Evidence |
+| --- | --- | --- |
+| ASN.mmdb | `c0507cfb091f42ac525f4eb8a0051a7897f5fac72e852799e01096583566033b` | GeoLite2-ASN, built 2025-09-03 UTC |
+| GEOIP.metadb | `7722ab3c5518a27de61f4d444528dbdf3d6067d1614b6c84c66b732fbf9021d7` | Meta-geoip0, built 2025-09-05 UTC |
+| GEOIP.dat | `2dea9374371ee651b15705293ebd25076cc62948eb8fb8121d69e25db5e1add8` | Country/IP rules, source dataset unverified |
+| GEOSITE.dat | `098b98841c252e4b0c83cfea9fae19a97b018e142070406f019f7343b9784ad5` | Domain rules, source dataset unverified |
+
+The [MaxMind GeoLite EULA](https://www.maxmind.com/en/geolite/eula) addresses attribution, downstream terms and disposal of superseded versions within 30 days of updates. See also [MaxMind's redistribution guidance](https://support.maxmind.com/knowledge-base/articles/commercial-license-for-geolite). A permanent APK with a fixed database needs a confirmed distribution and update path. Resolve each dataset separately. Simply deleting files breaks [first-run initialization](https://github.com/concord-net/FlClash/blob/deba70d80d2af509171f9c6465de9d14719f0399/lib/core/controller.dart#L49-L83), which extracts every missing file before starting the core.
+
+- The service icons include [upstream credits](https://github.com/concord-net/FlClash/blob/deba70d80d2af509171f9c6465de9d14719f0399/assets/images/services/LICENSE.md). Check the launcher and About artwork, including `icon.png`, `icon.ico` and the two contributor portraits, separately. The reviewed APK contained no `Icons.ttf`.
+- The scanner includes `libbarhopper_v3.so` from [ML Kit barcode-scanning 17.3.0](https://developers.google.com/ml-kit/vision/barcode-scanning/android) and three model assets. Review [ML Kit terms](https://developers.google.com/ml-kit/terms), source availability, compatibility with the combined license and disclosures before distributing this build.
 
 ## Corresponding source for an APK
 

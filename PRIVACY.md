@@ -16,6 +16,7 @@ While the VPN runs, the integration remembers up to 256 observed peer addresses 
 
 - ZeroTier infrastructure, controllers and peers participate in discovery and routing. They may learn node IDs, network membership and network endpoints. LAN discovery can expose local endpoint information to peers. See [ZeroTier privacy information](https://www.zerotier.com/privacy-policy/).
 - Proxy operators, DNS resolvers, subscription providers, remote rule sources and destination services may receive requests and related metadata according to your settings. Review providers before importing profiles or joining networks. A controller can change managed routes.
+- The QR scanner includes Google ML Kit barcode scanning. [Google's terms](https://developers.google.com/ml-kit/terms) describe SDK usage and performance metrics sent to Google and possible contact for updates.
 - The integration does not send the local status snapshot or diagnostic export to a project server. This statement covers the integration's own features. Upstream services and third-party builds have their own behavior.
 
 ## Backups, sharing and removal
@@ -29,6 +30,8 @@ The generated Android rules exclude the ZeroTier state directory, network ID fil
 Remove a network in the app and restart the VPN to stop using it. Revoke obsolete nodes at the controller. Clearing app storage or uninstalling can destroy the local identity and configuration. Delete exported files and remote copies separately. For a suspected exposure, see [SECURITY.md](SECURITY.md).
 
 ## 中文摘要
+
+扫码功能使用 Google ML Kit。根据 [Google 的说明](https://developers.google.com/ml-kit/terms)，该组件会向 Google 发送使用情况和性能指标，也可能联系服务器获取更新。
 
 Android VPN 会处理进入隧道的流量。代理、DNS、订阅、规则服务和 ZeroTier 控制器可能根据配置接收到相关请求或网络信息。排除代理的应用仍共用 VPN 的 DNS。只加入可信网络并导入可信配置。
 

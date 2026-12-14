@@ -18,6 +18,15 @@ import zipfile
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
+NOTICES = [ROOT / "LICENSE"] + [ROOT / "licenses" / name for name in (
+    "Apache-2.0.txt", "Cargokit.txt", "FlClashZT-assets.txt", "http-client-lite.txt",
+    "JetBrainsMono-OFL.txt", "LZ4.txt", "MPL-2.0.txt", "nlohmann-json-header.txt",
+    "nlohmann-json.txt", "prometheus-cpp-lite.txt", "wifi_ssid.txt", "ZeroTierOne.txt",
+)]
+FONT_HASHES = {
+    "JetBrainsMono-Regular.ttf": "a0bf60ef0f83c5ed4d7a75d45838548b1f6873372dfac88f71804491898d138f",
+    "Twemoji.Mozilla.ttf": "61db6397b8b32b72c585d538ef698a84cf78cf2558a14046b3fa0ec4cc362540",
+}
 FLCLASH = "deba70d80d2af509171f9c6465de9d14719f0399"  # v0.9.5
 ZEROTIER = "fc5c3ec22090b5b2a0f274e863651fe9ca489bf4"  # refs/tags/1.16.2
 MIHOMO = "fea29264f541cba170bb8b7dda84697aa1dbcc3b"
@@ -974,6 +983,13 @@ def apply_patches(app, zt, *, networks, lan_diagnostics, application_id):
     configure_app(app, application_id)
 
 
+def stage_notices(app):
+    folder = app / "android/app/src/main/assets/flclashzt-licenses"
+    folder.mkdir(parents=True, exist_ok=False)
+    for source in NOTICES:
+        shutil.copyfile(source, folder / source.name)
+
+
 def prepare(args):
     output = args.output
     output.mkdir(parents=True, exist_ok=False)
@@ -991,7 +1007,9 @@ def prepare(args):
     checkout(app / "plugins/prism_ui", args.prism_source, PRISM)
     apply_patches(app, zt, networks=args.networks, lan_diagnostics=args.lan_diagnostics,
                   application_id=args.application_id)
+    stage_notices(app)
     (output / "sources.json").write_text(json.dumps({
+        "notices": {path.name: sha256(path) for path in NOTICES},
         "flclash": FLCLASH, "mihomo": MIHOMO, "prism": PRISM, "zerotier": ZEROTIER,
         "application_id": args.application_id,
         "application_name": APP_NAME, "app_environment": APP_ENV,
@@ -1045,8 +1063,20 @@ def apk_identity(aapt, path, *, expected_name=None):
     return match.group(1), int(match.group(2))
 
 
+def check_apk_notices(apk):
+    for source in NOTICES:
+        name = "assets/flclashzt-licenses/" + source.name
+        if name not in apk.namelist() or apk.read(name) != source.read_bytes():
+            raise ValueError(f"Missing or altered APK notice: {name}")
+    for font, expected in FONT_HASHES.items():
+        name = "assets/flutter_assets/assets/fonts/" + font
+        if name not in apk.namelist() or hashlib.sha256(apk.read(name)).hexdigest() != expected:
+            raise ValueError(f"Review the changed font and its attribution: {font}")
+
+
 def check_apk_payload(path):
     with zipfile.ZipFile(path) as apk:
+        check_apk_notices(apk)
         libraries = {name for name in apk.namelist() if name.startswith("lib/") and name.endswith(".so")}
         required = {"lib/arm64-v8a/libclash.so", "lib/arm64-v8a/librust_api.so"}
         if not required <= libraries or any(not name.startswith("lib/arm64-v8a/") for name in libraries):

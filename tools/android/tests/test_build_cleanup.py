@@ -41,12 +41,15 @@ class BuildCleanupTest(unittest.TestCase):
                 apk.writestr("lib/arm64-v8a/libclash.so", b"clash")
                 apk.writestr("lib/arm64-v8a/librust_api.so", b"core")
                 apk.writestr("assets/flutter_assets/assets/data/GEOIP.dat", b"geo")
+                for source in combined.NOTICES:
+                    apk.write(source, "assets/flclashzt-licenses/" + source.name)
         if command[1] == "dump":
             return "package: name='org.flclashzt.app.preview' versionCode='5126'\napplication-label:'FlClashZT'"
 
     def package(self, *flags, runner=None):
         args = combined.args_from(["--output", str(self.root), "--version-code", "5126", *flags])
         with patch.object(combined, "sdk_paths", return_value=(Path("clang"),)), \
+                patch.object(combined, "FONT_HASHES", {}), \
                 patch.object(combined, "run", side_effect=runner or self.fake_run):
             combined.package_apk(args, args.output / "flclash", self.root, "flutter", "aapt", "signer")
 

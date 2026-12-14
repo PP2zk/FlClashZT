@@ -1,0 +1,24 @@
+FlClashZT asset credits
+
+JetBrainsMono-Regular.ttf
+Copyright 2020 The JetBrains Mono Project Authors
+https://github.com/JetBrains/JetBrainsMono/tree/v2.304
+Distributed unchanged under the SIL Open Font License 1.1.
+See JetBrainsMono-OFL.txt in this directory.
+
+Twemoji.Mozilla.ttf
+Twemoji graphics by Twitter and other contributors to the Twemoji project.
+https://github.com/twitter/twemoji
+Creative Commons Attribution 4.0 International
+https://creativecommons.org/licenses/by/4.0/
+Converted to TwemojiCOLRv0.ttf by the Emoji-COLRv0 project, vNov22.
+https://github.com/Emoji-COLRv0/Emoji-COLRv0/tree/vNov22
+The font is included byte-for-byte under a different filename.
+The project's current font table also lists CC BY-SA 4.0 for the font.
+https://creativecommons.org/licenses/by-sa/4.0/
+
+ASN.mmdb
+This product includes GeoLite data created by MaxMind.
+https://www.maxmind.com/
+https://www.maxmind.com/en/geolite/eula
+https://creativecommons.org/licenses/by-sa/4.0/

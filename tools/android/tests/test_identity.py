@@ -1,18 +1,47 @@
 import contextlib
+import hashlib
 import io
 from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import xml.etree.ElementTree as ET
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from build_combined import args_from, configure_backup
+import build_combined as build
 from sign_release import check_defaults
 
 
 class IdentityTests(unittest.TestCase):
+    def test_packaged_notices_and_font_identity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = Path(tmp)
+            build.stage_notices(app)
+            assets = app / "android/app/src/main/assets"
+            folder = assets / "flclashzt-licenses"
+            self.assertIn("TwemojiCOLRv0.ttf", (folder / "FlClashZT-assets.txt").read_text())
+            self.assertIn("SIL OPEN FONT LICENSE", (folder / "JetBrainsMono-OFL.txt").read_text())
+            fonts = {"example.ttf": hashlib.sha256(b"original").hexdigest()}
+            for fault in ("none", "missing", "altered", "font"):
+                with self.subTest(fault=fault), patch.object(build, "FONT_HASHES", fonts):
+                    with zipfile.ZipFile(io.BytesIO(), "w") as apk:
+                        for path in folder.iterdir():
+                            ofl = path.name == "JetBrainsMono-OFL.txt"
+                            if ofl and fault == "missing":
+                                continue
+                            apk.writestr("assets/flclashzt-licenses/" + path.name,
+                                         b"" if ofl and fault == "altered" else path.read_bytes())
+                        apk.writestr("assets/flutter_assets/assets/fonts/example.ttf",
+                                     b"changed" if fault == "font" else b"original")
+                        if fault == "none":
+                            build.check_apk_notices(apk)
+                        else:
+                            with self.assertRaisesRegex(ValueError, "example.ttf" if fault == "font" else "OFL"):
+                                build.check_apk_notices(apk)
+
     def test_backup_exclusions_cover_legacy_cloud_and_transfer(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

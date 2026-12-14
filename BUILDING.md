@@ -61,4 +61,25 @@ Sign only a trusted local build from a clean checkout. The manifest records sour
 
 ## Redistribution
 
+Inspect `assets/flclashzt-licenses/` inside the APK. The builder records notice hashes in `sources.json`. Both packaging and offline signing verify these files and the reviewed font binaries. To sign a candidate created before these checks, rebuild it with the updated generator first.
+
 A successful build and signature check do not establish redistribution rights. Review the [source and asset checklist](THIRD_PARTY_NOTICES.md) before sharing binaries. The generated tree contains third-party materials beyond the files tracked in this repository. Keep raw build logs private. They can contain environment values and personal paths.
+
+### GitHub release notes
+
+Build and sign from the same clean public revision. The signer records HEAD at signing time. Check that the revision in `RELEASE.md` matches the public tag and that the source links below provide the exact inputs in `sources.json`, including required dependency sources and build scripts. Test access without a maintainer account. Keep those sources available while offering the APK.
+
+Attach the four files from the signed release directory unchanged. Run `sha256sum -c SHA256SUMS` there before upload. Fill in the following text in the GitHub release description. Editing the generated `RELEASE.md` would invalidate its checksum.
+
+```markdown
+## FlClashZT <versionCode> · Android arm64
+
+<Changes and known issues>
+
+Install FlClashZT-<versionCode>-arm64.apk (org.flclashzt.app).
+Verify the download against SHA256SUMS. The signing certificate SHA-256 is <digest from RELEASE.md>.
+
+- [Integration and build instructions](https://github.com/PP2zk/FlClashZT/blob/<public-commit>/BUILDING.md)
+- [Complete corresponding source](<public source archive or source index URL>) · Exact inputs in sources.json
+- [Licenses and credits](https://github.com/PP2zk/FlClashZT/blob/<public-commit>/THIRD_PARTY_NOTICES.md)
+```
