@@ -1,0 +1,57 @@
+name: Android preview
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    env:
+      FLUTTER_SUPPRESS_ANALYTICS: "true"
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: '1.27.1'
+          cache: false
+      - name: Run generator and LAN cache tests
+        run: |
+          python3 -B -m unittest discover -s tools/android/tests
+          g++ -std=c++17 tools/android/tests/lan_paths_test.cpp -o "$RUNNER_TEMP/lan-test"
+          "$RUNNER_TEMP/lan-test" "$RUNNER_TEMP/lan-fixture"
+      - name: Set up Flutter and Android
+        run: |
+          rustup toolchain install 1.99.0 --profile minimal --target aarch64-linux-android
+          echo "RUSTUP_TOOLCHAIN=1.99.0" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+          git clone --depth=1 --branch 3.50.1 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          test "$(git -C "$RUNNER_TEMP/flutter" rev-parse HEAD)" = ae9b586f34a8443573f82ef57c3bf914a908cbf7
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "platforms;android-35" "platforms;android-36" "platforms;android-37.0" "build-tools;37.0.0" "build-tools;36.0.0" "ndk;28.2.13676358" "cmake;3.22.1"
+      - name: Build and verify arm64 preview
+        run: |
+          dart tools/android/tests/zerotier_backup_test.dart
+          dart tools/android/tests/zerotier_status_test.dart
+          python3 tools/android/build_combined.py --output build/preview
+          sha256sum build/preview/FlClashZT-arm64.apk
+      - name: Test the generated network status page
+        run: |
+          cp tools/android/tests/zerotier_view_test.dart build/preview/flclash/test/
+          cd build/preview/flclash
+          sed -i 's/build_assets: true/build_assets: false/g' pubspec.yaml
+          flutter test --no-pub test/zerotier_view_test.dart
+      - name: Test generated routing code
+        run: |
+          core=build/preview/flclash/core
+          cp tools/android/tests/app_router_test.go "$core/Clash.Meta/listener/sing_tun/"
+          cp tools/android/tests/proxy_access_control_test.go "$core/Clash.Meta/tunnel/"
+          cd "$core"
+          go test ./ztbridge
+          go test github.com/metacubex/mihomo/listener/sing_tun github.com/metacubex/mihomo/tunnel -run TestAndroid -count=1

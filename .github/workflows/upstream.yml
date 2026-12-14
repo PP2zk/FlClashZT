@@ -1,0 +1,26 @@
+name: Upstream patch compatibility
+on:
+  schedule:
+    - cron: '17 2 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Check release pins and patch application
+        run: python3 -B tools/android/check_upstream.py --json build/upstream-check.json
+      - name: Keep the report including failed checks
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: upstream-check
+          path: build/upstream-check.json
+          retention-days: 30
+          if-no-files-found: warn
