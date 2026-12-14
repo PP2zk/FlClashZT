@@ -4,22 +4,30 @@
 
 Use FlClash proxy rules and reach devices on ZeroTier from **one Android VPN**. No root or Shizuku required. For example, you can SSH to a workstation on a private network while another app accesses the internet directly.
 
-**Android arm64 · Source preview** — This repository provides the integration and build tools. No official APK is included. [Review redistribution requirements](THIRD_PARTY_NOTICES.md) before sharing a build.
+**[Download the stable APK · v2026121502](https://github.com/PP2zk/FlClashZT/releases/download/v2026121502/FlClashZT-2026121502-arm64.apk)** · [Latest release and checksums](https://github.com/PP2zk/FlClashZT/releases/latest)
 
-## Build and connect
+Requires Android 7.0 or later on arm64. The release package is `org.flclashzt.app`.
 
-1. Install the [pinned toolchain](BUILDING.md) and run the commands below from the repository root. Use a fresh output directory.
-2. Install `build/preview/FlClashZT-arm64.apk` on an arm64 phone. The preview package `org.flclashzt.app.preview` has its own storage. Back up your existing configuration before switching apps.
+## Install and connect
+
+1. Download and install the APK above. To keep your settings and ZeroTier identity when updating FlClashZT, install over the existing release.
+2. If you are switching from upstream FlClash or the preview, back up your settings and restore them in FlClashZT. Each app has separate storage.
 3. Import a trusted Clash profile, enable VPN mode and open **Profiles → ZeroTier Networks → Add Network**. Enter the 16-digit hexadecimal network ID. Repeat for additional networks.
 4. Start the VPN and approve Android's request. Restart the VPN after changing the network list. On the same page, copy the node ID and authorize it on each private network's controller. Set addresses and managed routes there.
 5. Expand a joined network to see its addresses and routes. Test a managed destination and a public site separately.
+
+Android allows one active VPN per user. Stop other VPN clients first. If an old FlClash core still owns the DNS or proxy port, stop it before reopening this app. A new installation gets a new ZeroTier identity.
+
+## Build a preview from source
+
+Install the [pinned toolchain](BUILDING.md) and run these commands from the repository root with a fresh output directory.
 
 ```sh
 python -B -m unittest discover -s tools/android/tests
 python -B tools/android/build_combined.py --output build/preview
 ```
 
-Android allows one active VPN per user. Stop other VPN clients first. If an old FlClash core still owns the DNS or proxy port, stop it before reopening this app. A new installation gets a new ZeroTier identity.
+The resulting `build/preview/FlClashZT-arm64.apk` uses the package ID `org.flclashzt.app.preview` and can be installed alongside the stable release. [Review redistribution requirements](THIRD_PARTY_NOTICES.md) before sharing a build.
 
 ## Which traffic goes where?
 

@@ -4,22 +4,30 @@
 
 在 Android 上用一个 VPN 同时运行 FlClash 代理和 ZeroTier 私网。无需 root 或 Shizuku。例如，你可以用 SSH 访问私网工作站，同时让指定应用直连公网。
 
-**Android arm64 源码预览版**。仓库提供集成代码和构建工具，暂未提供官方 APK。分发自行构建的安装包前，请阅读[第三方授权说明](THIRD_PARTY_NOTICES.md)。
+**[下载正式版 APK · v2026121502](https://github.com/PP2zk/FlClashZT/releases/download/v2026121502/FlClashZT-2026121502-arm64.apk)** · [最新版本与校验信息](https://github.com/PP2zk/FlClashZT/releases/latest)
 
-## 构建与连接
+适用于 Android 7.0 及以上的 arm64 设备。正式版包名为 `org.flclashzt.app`。
 
-1. 按[构建指南](BUILDING.md)安装指定版本的工具链，在仓库根目录运行下方命令。每次构建使用新的输出目录。
-2. 在 arm64 手机上安装 `build/preview/FlClashZT-arm64.apk`。预览版包名为 `org.flclashzt.app.preview`，数据独立。迁移前请备份旧应用配置。
+## 安装与连接
+
+1. 下载并安装上方 APK。更新正式版时直接覆盖安装，保留现有配置和 ZeroTier 身份。
+2. 如果从原版 FlClash 或预览版迁移，请先备份配置，再在正式版中恢复。各应用的数据彼此独立。
 3. 导入可信的 Clash 配置，启用 VPN 模式。打开 **Profiles → ZeroTier Networks → Add Network**，输入 16 位十六进制网络 ID。可以添加多个网络。
 4. 启动 VPN 并确认 Android 授权。修改网络列表后重启 VPN。在同一页面查看节点 ID，前往各私网的控制器授权节点，由控制器分配地址和管理路由。
 5. 点击已加入的网络查看地址与路由。分别测试私网服务和公网网站。
+
+同一 Android 用户只能同时运行一个 VPN。切换应用前请停止原 VPN。如果旧版 FlClash 后台仍占用 DNS 或代理端口，请先停止旧核心，再重新打开本应用。全新安装会生成新的 ZeroTier 身份。
+
+## 自行构建预览版
+
+按[构建指南](BUILDING.md)安装指定版本的工具链，在仓库根目录运行以下命令。每次构建使用新的输出目录。
 
 ```sh
 python -B -m unittest discover -s tools/android/tests
 python -B tools/android/build_combined.py --output build/preview
 ```
 
-同一 Android 用户只能同时运行一个 VPN。切换应用前请停止原 VPN。如果旧版 FlClash 后台仍占用 DNS 或代理端口，请先停止旧核心，再重新打开本应用。全新安装会生成新的 ZeroTier 身份。
+生成的 `build/preview/FlClashZT-arm64.apk` 使用独立包名 `org.flclashzt.app.preview`，可与正式版共存。分发前请阅读[第三方授权说明](THIRD_PARTY_NOTICES.md)。
 
 ## 流量如何分配
 
