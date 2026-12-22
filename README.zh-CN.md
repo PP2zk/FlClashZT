@@ -4,7 +4,7 @@
 
 在 Android 上用一个 VPN 同时运行 FlClash 代理和 ZeroTier 私网。无需 root 或 Shizuku。例如，你可以用 SSH 访问私网工作站，同时让指定应用直连公网。
 
-**[下载正式版 APK · v2026121502](https://github.com/PP2zk/FlClashZT/releases/download/v2026121502/FlClashZT-2026121502-arm64.apk)** · [最新版本与校验信息](https://github.com/PP2zk/FlClashZT/releases/latest)
+**[下载正式版 APK · v2026122205](https://github.com/PP2zk/FlClashZT/releases/download/v2026122205/FlClashZT-2026122205-arm64.apk)** · [最新版本与校验信息](https://github.com/PP2zk/FlClashZT/releases/latest)
 
 适用于 Android 7.0 及以上的 arm64 设备。正式版包名为 `org.flclashzt.app`。
 
