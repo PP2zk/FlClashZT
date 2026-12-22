@@ -27,6 +27,7 @@ func StartCombined(fd int, address, dns, snapshot string, protect func(int) bool
 		log.Errorln("Invalid combined VPN settings: %v", err)
 		return nil, nil
 	}
+	apps.StartDiagnostics(constant.Path.HomeDir())
 	apps.SetAccess(settings.ProxyAccessControl)
 	networks, err := ztbridge.ParseNetworks(string(settings.Networks))
 	if err != nil {

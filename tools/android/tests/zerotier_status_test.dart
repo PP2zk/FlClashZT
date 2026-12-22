@@ -57,49 +57,138 @@ Future<void> main() async {
         ZeroTierStatus.decode(raw, stamp - 1) == null,
     'freshness',
   );
-  final output = utf8.decode(status.diagnostics(42));
-  check(
-    status.peers.first.addresses.join(',') == '198.51.100.9,fd12::5' &&
-        status.peers.first.lastKnownAddresses.single == '203.0.113.8' &&
-        status.peers[1].lastKnownAddresses.isEmpty &&
-        status.peers[1].addresses.isEmpty,
-    'peer virtual addresses and legacy snapshots',
-  );
-  for (final sensitive in [
-    '198.51.100.9',
-    'fd12::5',
-    '203.0.113.8',
-    marker,
-    '123456789',
-    '0123456789',
-    '192.0.2',
-    '2001:db8',
-    '1122334455',
-    'aabbccddee',
-    '6666666666',
-  ]) {
-    check(!output.contains(sensitive), 'sensitive diagnostic data');
-  }
-  final report = jsonDecode(output);
-  check(
-    report['networks'][0]['addressesV6'] == 1 &&
-        report['networks'][0]['routes'] == 2 &&
-        report['networks'][1]['status'] == 'ACCESS_DENIED',
-    'network summary',
-  );
-  check(
-    report['events'].length == 1 && report['events'][0]['ageMs'] == 400,
-    'sanitized event',
-  );
-  check(
-    report['peers'][1]['latencyMs'] == 17 &&
-        report['peers'][2]['path'] == 'UNKNOWN',
-    'path summary',
-  );
   final home = await Directory.systemTemp.createTemp('flclashzt-status-');
   try {
+    final output = utf8.decode(
+      await ZeroTierStatus.exportDiagnostics(home.path, 42, status),
+    );
+    check(
+      status.peers.first.addresses.join(',') == '198.51.100.9,fd12::5' &&
+          status.peers.first.lastKnownAddresses.single == '203.0.113.8' &&
+          status.peers[1].lastKnownAddresses.isEmpty &&
+          status.peers[1].addresses.isEmpty,
+      'peer virtual addresses and legacy snapshots',
+    );
+    for (final sensitive in [
+      '198.51.100.9',
+      'fd12::5',
+      '203.0.113.8',
+      marker,
+      '123456789',
+      '0123456789',
+      '192.0.2',
+      '2001:db8',
+      '1122334455',
+      'aabbccddee',
+      '6666666666',
+    ]) {
+      check(!output.contains(sensitive), 'sensitive diagnostic data');
+    }
+    final report = jsonDecode(output);
+    check(
+      report['networks'][0]['addressesV6'] == 1 &&
+          report['networks'][0]['routes'] == 2 &&
+          report['networks'][1]['status'] == 'ACCESS_DENIED',
+      'network summary',
+    );
+    check(
+      report['events'].length == 1 && report['events'][0]['ageMs'] == 400,
+      'sanitized event',
+    );
+    check(
+      report['peers'][1]['latencyMs'] == 17 &&
+          report['peers'][2]['path'] == 'UNKNOWN',
+      'path summary',
+    );
     check(await ZeroTierStatus.read(home.path) == null, 'no node');
     final dir = await Directory('${home.path}/embedded-zerotier').create();
+    final incident = File('${dir.path}/direct-health.json');
+    final now = DateTime.now().millisecondsSinceEpoch;
+    await incident.writeAsString(
+      jsonEncode([
+        {
+          'timestampMs': now - 20,
+          'event': 'physical DNS wait expired',
+          'count': 3,
+          'host': marker,
+          'dial': {
+            'protocol': 'TCP',
+            'code': 'timeout',
+            'addressBits': 0,
+            'source': 'resolved',
+            'elapsedMs': 22,
+            'linkAgeMs': -1,
+            'uid': marker,
+          },
+        },
+        {
+          'timestampMs': now,
+          'event': 'UDP UID unknown recovered',
+          'count': 1,
+          'dial': {'code': marker},
+        },
+        {'timestampMs': now, 'event': marker, 'count': 2},
+        {
+          'timestampMs': now,
+          'event': 'physical DNS attempt',
+          'count': 1,
+          'dns': {
+            'attempt': 2,
+            'result': 'success',
+            'late': true,
+            'nativeMs': 85,
+            'joins': 4,
+            'queueMs': 0,
+            'domain': marker,
+          },
+        },
+        {
+          'timestampMs': now,
+          'event': 'TCP fake mapping missing',
+          'count': 6,
+          'owners': 1,
+          'targets': 2,
+          'uid': marker,
+          'pool': {
+            'Opens': 2,
+            'Evictions': 1,
+            'StorageErrors': marker,
+            'other': marker,
+          },
+        },
+      ]),
+    );
+    final offline = utf8.decode(
+      await ZeroTierStatus.exportDiagnostics(home.path, 42, null),
+    );
+    final events = jsonDecode(offline)['directEvents'];
+    check(
+      events.length == 4 &&
+          events[2]['dns']['joins'] == 4 &&
+          events[2]['dns']['late'] == true &&
+          events[2]['dns'].length == 6 &&
+          events.first['dial']['elapsedMs'] == 22 &&
+          events.first['dial'].length == 5 &&
+          !events[1].containsKey('dial') &&
+          events.last['owners'] == 1 &&
+          events.last['targets'] == 2 &&
+          events.last['pool']['Evictions'] == 1 &&
+          events.last['pool'].length == 2 &&
+          events.first['count'] == 3 &&
+          events.first['ageMs'] >= 20 &&
+          !offline.contains(marker) &&
+          !offline.contains('timestampMs'),
+      'offline redaction',
+    );
+    await incident.writeAsString('invalid');
+    check(
+      jsonDecode(
+        utf8.decode(
+          await ZeroTierStatus.exportDiagnostics(home.path, 42, status),
+        ),
+      )['directEvents'].isEmpty,
+      'broken history',
+    );
     check(await ZeroTierStatus.read(home.path) == null, 'no snapshot');
     check(await File('${dir.path}/status.request').exists(), 'request');
     await File('${dir.path}/status.json').writeAsString(

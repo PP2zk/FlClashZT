@@ -5,6 +5,19 @@ import java.math.BigInteger
 import java.net.Inet6Address
 import java.net.InetAddress
 
+// A losing link can still carry traffic until Android reports onLost.
+// Rank a snapshot so callbacks cannot change the comparator midway.
+internal data class UnderlayCandidate<T>(
+    val value: T,
+    val validated: Boolean,
+    val losing: Boolean,
+    val priority: Int,
+    val handle: Long,
+)
+
+internal fun <T> chooseUnderlay(links: Collection<UnderlayCandidate<T>>): T? =
+    links.minWithOrNull(compareBy({ !it.validated }, { it.losing }, { it.priority }, { it.handle }))?.value
+
 internal fun supportsInternetV6(addresses: List<InetAddress>, defaultRoute: Boolean) =
     defaultRoute && addresses.any {
         it is Inet6Address && !it.isLinkLocalAddress && !it.isLoopbackAddress &&

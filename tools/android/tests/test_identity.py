@@ -67,7 +67,7 @@ class IdentityTests(unittest.TestCase):
             for mode in (legacy, modern.find("cloud-backup"), modern.find("device-transfer")):
                 self.assertIsNotNone(mode)
                 self.assertEqual({(e.get("domain"), e.get("path")) for e in mode.findall("exclude")},
-                                 {("file", "embedded-zerotier"), ("file", "zerotier-networks.json"),
+                                 {("file", "cache.db"), ("file", "embedded-zerotier"), ("file", "zerotier-networks.json"),
                                   ("external", "zt-diagnostics")})
                 self.assertEqual(mode.findall("include"), [])
 

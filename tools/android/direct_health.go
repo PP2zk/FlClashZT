@@ -1,0 +1,282 @@
+package sing_tun
+
+import (
+	"encoding/json"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"github.com/metacubex/mihomo/component/fakeip"
+)
+
+// Only fixed event names from this package. No socket, UID, host or error text.
+type dialDetails struct {
+	Protocol  string `json:"protocol"`
+	Code      string `json:"code"`
+	Source    string `json:"source"`
+	Family    int    `json:"addressBits"`
+	Elapsed   int64  `json:"elapsedMs"`
+	SinceLink int64  `json:"linkAgeMs"`
+}
+type recoveryKey struct {
+	uid      int
+	protocol string
+}
+type dnsDetails struct {
+	Attempt  int    `json:"attempt"`
+	NativeMS int64  `json:"nativeMs"`
+	QueueMS  int64  `json:"queueMs"`
+	Joins    int    `json:"joins"`
+	Result   string `json:"result"`
+	Late     bool   `json:"late"`
+}
+type directEvent struct {
+	DNS     *dnsDetails       `json:"dns,omitempty"`
+	Dial    *dialDetails      `json:"dial,omitempty"`
+	Owners  int               `json:"owners,omitempty"`
+	Targets int               `json:"targets,omitempty"`
+	Pool    *fakeip.PoolStats `json:"pool,omitempty"`
+	Time    int64             `json:"timestampMs"`
+	Name    string            `json:"event"`
+	Count   int               `json:"count"`
+}
+type directHealth struct {
+	// Bounded transient sets for one burst. Only their sizes are serialized.
+	owners     map[int]struct{}
+	targets    map[netip.Addr]struct{}
+	lastPool   fakeip.PoolStats
+	pending    map[recoveryKey]time.Time
+	fresh      bool
+	mu         sync.Mutex
+	events     []directEvent
+	dirty      chan struct{}
+	stop, done chan struct{}
+	failed     bool
+}
+
+const historyLimit = 64
+
+// Start once before forwarding starts. Reuse the private, backup-excluded
+// directory so stopping the VPN does not destroy the incident history.
+func (r *AppRouter) StartDiagnostics(home string) {
+	if home == "" {
+		return
+	}
+	dir := filepath.Join(home, "embedded-zerotier")
+	if os.MkdirAll(dir, 0700) != nil {
+		return
+	}
+	path := filepath.Join(dir, "direct-health.json")
+	h := &r.health
+	if info, err := os.Stat(path); err == nil && info.Size() < 32768 {
+		if data, err := os.ReadFile(path); err == nil {
+			var previous []directEvent
+			if json.Unmarshal(data, &previous) == nil && len(previous) <= historyLimit {
+				h.events = previous
+			}
+		}
+	}
+	h.fresh = true
+	h.lastPool = fakeip.Stats()
+	h.dirty = make(chan struct{}, 1)
+	h.stop = make(chan struct{})
+	h.done = make(chan struct{})
+	go h.write(path)
+}
+func (h *directHealth) close() {
+	if h.stop != nil {
+		close(h.stop)
+		<-h.done
+	}
+}
+func (h *directHealth) failure(name string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.failed = true
+	h.add(name)
+}
+func (h *directHealth) dial(name string, d dialDetails, uid int) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.dirty == nil {
+		return
+	}
+	h.failed = true
+	now := time.Now()
+	if h.pending == nil {
+		h.pending = make(map[recoveryKey]time.Time)
+	}
+	h.expirePending(now)
+	key := recoveryKey{uid, d.Protocol}
+	if _, ok := h.pending[key]; ok || len(h.pending) < 64 {
+		h.pending[key] = now
+	}
+	h.addDetails(name, &d)
+}
+func (h *directHealth) expirePending(now time.Time) {
+	for key, t := range h.pending {
+		if now.Sub(t) > time.Minute {
+			delete(h.pending, key)
+		}
+	}
+}
+func (h *directHealth) directSuccess(protocol string, uid int) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	key := recoveryKey{uid, protocol}
+	failed, ok := h.pending[key]
+	delete(h.pending, key)
+	if ok && time.Since(failed) <= time.Minute {
+		h.add(protocol + " same owner success")
+	} else if h.failed {
+		h.add(protocol + " success")
+	}
+	h.failed = false
+}
+func (h *directHealth) event(name string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if name == "network selected" || name == "addresses changed" || name == "network grace" {
+		h.failed = true
+	}
+	h.add(name)
+}
+func (h *directHealth) mapping(protocol string, reason error, uid int, ip netip.Addr) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.dirty == nil {
+		return
+	}
+	h.failed = true
+	// Only these local sentinel errors may become event names.
+	kind := "invalid destination"
+	switch reason {
+	case missingFake:
+		kind = "fake mapping missing"
+	case malformedFake:
+		kind = "fake host malformed"
+	case literalFake:
+		kind = "fake host literal"
+	}
+	h.add(protocol + " " + kind)
+	if h.owners == nil {
+		h.owners = make(map[int]struct{})
+		h.targets = make(map[netip.Addr]struct{})
+	}
+	if len(h.owners) < 64 {
+		h.owners[uid] = struct{}{}
+	}
+	if len(h.targets) < 64 {
+		h.targets[ip] = struct{}{}
+	}
+	e := &h.events[len(h.events)-1]
+	e.Owners = len(h.owners)
+	e.Targets = len(h.targets)
+	stats := fakeip.Stats()
+	e.Pool = &stats
+}
+
+func (h *directHealth) samplePool() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	stats := fakeip.Stats()
+	last := h.lastPool
+	if stats.Opens != last.Opens || stats.Evictions != last.Evictions || stats.Exhausted != last.Exhausted || stats.StorageErrors != last.StorageErrors || stats.Flushes != last.Flushes {
+		h.add("fake pool changed")
+		h.events[len(h.events)-1].Pool = &stats
+	}
+	h.lastPool = stats
+}
+
+func (h *directHealth) add(name string) { h.addDetails(name, nil) }
+func sameDial(a, b *dialDetails) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.Code == b.Code && a.Protocol == b.Protocol && a.Source == b.Source && a.Family == b.Family
+}
+func (h *directHealth) addDetails(name string, d *dialDetails) {
+	h.appendEvent(name, d, nil)
+}
+func (h *directHealth) dns(detail dnsDetails) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.appendEvent("physical DNS attempt", nil, &detail)
+}
+func sameDNS(a, b *dnsDetails) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.Attempt == b.Attempt && a.Late == b.Late && a.Result == b.Result
+}
+func (h *directHealth) appendEvent(name string, d *dialDetails, dns *dnsDetails) {
+	if h.dirty == nil {
+		return
+	}
+	now := time.Now().UnixMilli()
+	n := len(h.events)
+	if !h.fresh && n > 0 && h.events[n-1].Name == name && sameDial(h.events[n-1].Dial, d) && sameDNS(h.events[n-1].DNS, dns) && now-h.events[n-1].Time < 5000 && now >= h.events[n-1].Time {
+		h.events[n-1].Count++
+	} else {
+		if n == historyLimit {
+			h.events = h.events[1:]
+		}
+		h.fresh = false
+		h.owners = nil
+		h.targets = nil
+		h.events = append(h.events, directEvent{Time: now, Name: name, Count: 1, Dial: d, DNS: dns})
+	}
+	select {
+	case h.dirty <- struct{}{}:
+	default:
+	}
+}
+func (h *directHealth) write(path string) {
+	defer close(h.done)
+	tick := time.NewTicker(5 * time.Second)
+	defer tick.Stop()
+	flush := func() {
+		h.mu.Lock()
+		if len(h.events) == 0 {
+			h.mu.Unlock()
+			return
+		}
+		data, err := json.Marshal(h.events)
+		h.mu.Unlock()
+		if err != nil {
+			return
+		}
+		tmp := path + ".tmp"
+		if os.WriteFile(tmp, data, 0600) != nil || os.Rename(tmp, path) != nil {
+			_ = os.Remove(tmp)
+		}
+	}
+	for {
+		select {
+		case <-tick.C:
+			h.samplePool()
+			h.mu.Lock()
+			h.expirePending(time.Now())
+			if n := len(h.events); n > 0 && time.Now().UnixMilli()-h.events[n-1].Time >= 5000 {
+				h.owners = nil
+				h.targets = nil
+			}
+			h.mu.Unlock()
+		case <-h.stop:
+			h.samplePool()
+			flush()
+			return
+		case <-h.dirty:
+			flush()
+			select {
+			case <-h.stop:
+				h.samplePool()
+				flush()
+				return
+			case <-time.After(5 * time.Second):
+			}
+		}
+	}
+}

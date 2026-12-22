@@ -13,7 +13,8 @@ static int physical_lookup(net_handle_t network, const char *name, char *out, in
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
     hints.ai_flags = AI_ADDRCONFIG;
-    if (android_getaddrinfofornetwork(network, name, NULL, &hints, &answers)) return 0;
+    int status = android_getaddrinfofornetwork(network, name, NULL, &hints, &answers);
+    if (status != 0) return status == EAI_AGAIN ? -1 : 0;
     int n = 0;
     for (struct addrinfo *a = answers; a && n < limit; a = a->ai_next) {
         if (a->ai_family != AF_INET && a->ai_family != AF_INET6) continue;
@@ -34,53 +35,30 @@ import (
 	"syscall"
 	"time"
 	"unsafe"
+
+	"github.com/metacubex/mihomo/listener/sing_tun"
 )
 
-// The NDK resolver uses the chosen Android network and its DNS cache.
-// Limit outstanding libc calls even when a caller cancels during handoff.
-var resolving = make(chan struct{}, 16)
-
-func physicalAddresses(ctx context.Context, handle uint64, host string) ([]netip.Addr, error) {
-	if ip, err := netip.ParseAddr(host); err == nil {
-		return []netip.Addr{ip}, nil
-	}
-	select {
-	case resolving <- struct{}{}:
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
-	result := make(chan []netip.Addr, 1)
-	go func() {
-		defer func() { <-resolving }()
-		name := C.CString(host)
-		defer C.free(unsafe.Pointer(name))
-		var data [16][64]C.char
-		n := int(C.physical_lookup(C.net_handle_t(handle), name, &data[0][0], 16))
-		var ips []netip.Addr
-		for i := 0; i < n; i++ {
-			if ip, err := netip.ParseAddr(C.GoString(&data[i][0])); err == nil && ip.IsGlobalUnicast() {
-				ips = append(ips, ip.Unmap())
-			}
+func lookupPhysical(handle uint64, host string) sing_tun.DNSAnswer {
+	name := C.CString(host)
+	defer C.free(unsafe.Pointer(name))
+	var data [16][64]C.char
+	n := int(C.physical_lookup(C.net_handle_t(handle), name, &data[0][0], 16))
+	var ips []netip.Addr
+	for i := 0; i < n; i++ {
+		if ip, err := netip.ParseAddr(C.GoString(&data[i][0])); err == nil && ip.IsGlobalUnicast() {
+			ips = append(ips, ip.Unmap())
 		}
-		result <- ips
-	}()
-	select {
-	case ips := <-result:
-		if len(ips) == 0 {
-			return nil, errors.New("physical DNS lookup failed")
-		}
-		return ips, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
 	}
+	return sing_tun.DNSAnswer{IPs: ips, Temporary: n < 0}
 }
 
-func PhysicalDialer(protect func(int) bool) func(context.Context, uint64, string, string, uint16) (net.Conn, error) {
-	return func(ctx context.Context, handle uint64, protocol, host string, port uint16) (net.Conn, error) {
+func PhysicalDialer(protect func(int) bool) func(context.Context, *sing_tun.DirectDNS, uint64, string, string, uint16) (net.Conn, error) {
+	return func(ctx context.Context, dns *sing_tun.DirectDNS, handle uint64, protocol, host string, port uint16) (net.Conn, error) {
 		if handle == 0 {
-			return nil, errors.New("no physical network")
+			return nil, sing_tun.ErrNoNetwork
 		}
-		ips, err := physicalAddresses(ctx, handle, host)
+		ips, err := dns.Addresses(ctx, handle, host, lookupPhysical)
 		if err != nil {
 			return nil, err
 		}
@@ -88,14 +66,11 @@ func PhysicalDialer(protect func(int) bool) func(context.Context, uint64, string
 			var failure error
 			err := raw.Control(func(fd uintptr) {
 				if !protect(int(fd)) {
-					failure = errors.New("VPN socket protection failed")
+					failure = sing_tun.ErrProtect
 					return
 				}
 				if rc, e := C.android_setsocknetwork(C.net_handle_t(handle), C.int(fd)); rc != 0 {
-					failure = e
-					if failure == nil {
-						failure = errors.New("physical network binding failed")
-					}
+					failure = errors.Join(sing_tun.ErrBind, e)
 				}
 			})
 			if err != nil {
@@ -103,13 +78,7 @@ func PhysicalDialer(protect func(int) bool) func(context.Context, uint64, string
 			}
 			return failure
 		}}
-		// Try the alternate family early if the first address is unreachable.
-		for i := 1; i < len(ips); i++ {
-			if ips[i].Is4() != ips[0].Is4() {
-				ips[i], ips[1] = ips[1], ips[i]
-				break
-			}
-		}
+		dns.Order(ips)
 		for i, ip := range ips {
 			d.Timeout = 0
 			if i+1 < len(ips) {
@@ -120,8 +89,9 @@ func PhysicalDialer(protect func(int) bool) func(context.Context, uint64, string
 			if err == nil {
 				return conn, nil
 			}
+			err = &sing_tun.DialError{Family: ip.BitLen(), Cause: err}
 			if ctx.Err() != nil {
-				return nil, ctx.Err()
+				return nil, &sing_tun.DialError{Family: ip.BitLen(), Cause: ctx.Err()}
 			}
 		}
 		return nil, err

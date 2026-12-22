@@ -50,8 +50,11 @@ jobs:
       - name: Test generated routing code
         run: |
           core=build/preview/flclash/core
+          cp tools/android/tests/fakeip_leases_test.go "$core/Clash.Meta/component/fakeip/"
+          cp tools/android/tests/fakeip_config_test.go "$core/Clash.Meta/config/"
           cp tools/android/tests/app_router_test.go "$core/Clash.Meta/listener/sing_tun/"
           cp tools/android/tests/proxy_access_control_test.go "$core/Clash.Meta/tunnel/"
           cd "$core"
           go test ./ztbridge
+          go test github.com/metacubex/mihomo/component/fakeip github.com/metacubex/mihomo/config -run 'TestAndroid|TestPool_' -count=1
           go test github.com/metacubex/mihomo/listener/sing_tun github.com/metacubex/mihomo/tunnel -run TestAndroid -count=1

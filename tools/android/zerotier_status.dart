@@ -121,9 +121,165 @@ class ZeroTierStatus {
     return decode(text, DateTime.now().millisecondsSinceEpoch);
   }
 
+  // Direct routing works even without a running ZeroTier node. Read the
+  // bounded incident history only on an explicit export, including offline.
+  static Future<Uint8List> exportDiagnostics(
+    String home,
+    int build,
+    ZeroTierStatus? live,
+  ) async {
+    final report =
+        live?._report(build) ?? <String, dynamic>{'schema': 1, 'build': build};
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final events = <Map<String, dynamic>>[];
+    final allowed = {
+      'network selected',
+      'network grace',
+      'grace ended',
+      'no network',
+      'addresses changed',
+      'owner unknown',
+      'TCP handover retry',
+      'IPv6 capability changed',
+      'UDP unverified flow cancelled',
+      'UDP owner or policy changed',
+      for (final protocol in ['TCP', 'UDP']) ...[
+        '$protocol same owner success',
+        '$protocol owner changed during lookup',
+        for (final kind in ['UID', 'package']) ...[
+          '$protocol $kind unknown',
+          '$protocol $kind unknown recovered',
+        ],
+      ],
+      'invalid TCP mapping',
+      'invalid UDP mapping',
+      'fake pool changed',
+      'TCP invalid destination',
+      'UDP invalid destination',
+      'TCP fake mapping missing',
+      'UDP fake mapping missing',
+      'TCP fake host malformed',
+      'UDP fake host malformed',
+      'TCP fake host literal',
+      'UDP fake host literal',
+      'direct TCP dial failed',
+      'direct UDP dial failed',
+      'UDP reply timeout',
+      'direct UDP write failed',
+      'UDP classification queue full',
+      'UDP flow queue full',
+      'UDP session changed or full',
+      'UDP reply failed',
+      'TCP success',
+      'UDP success',
+      'physical DNS lookup failed',
+      'physical DNS attempt',
+      'physical DNS capacity exhausted',
+      'physical DNS wait expired',
+      'no physical network',
+      'physical network binding failed',
+      'VPN socket protection failed',
+    };
+    try {
+      final file = File('$home/embedded-zerotier/direct-health.json');
+      if (await file.length() < 32768) {
+        final data = jsonDecode(await file.readAsString());
+        if (data is List) {
+          for (final row in data.take(64)) {
+            if (row is! Map || !allowed.contains(row['event'])) continue;
+            final stamp = row['timestampMs'];
+            final count = row['count'];
+            if (stamp is! int ||
+                stamp <= 0 ||
+                stamp > now ||
+                count is! int ||
+                count < 1)
+              continue;
+            final pool = row['pool'];
+            final dial = row['dial'];
+            final dns = row['dns'];
+            final owners = row['owners'];
+            final targets = row['targets'];
+            events.add({
+              if (row['event'] == 'physical DNS attempt' &&
+                  dns is Map &&
+                  const [1, 2].contains(dns['attempt']) &&
+                  const [
+                    'success',
+                    'empty',
+                    'temporary',
+                    'expired',
+                  ].contains(dns['result']) &&
+                  dns['late'] is bool)
+                'dns': {
+                  for (final key in ['attempt', 'result', 'late'])
+                    key: dns[key],
+                  for (final key in ['nativeMs', 'queueMs', 'joins'])
+                    if (dns[key] is int && dns[key] >= 0) key: dns[key],
+                },
+              if (dial is Map &&
+                  const ['TCP', 'UDP'].contains(dial['protocol']) &&
+                  const ['literal', 'resolved'].contains(dial['source']) &&
+                  const [
+                    'timeout',
+                    'network unreachable',
+                    'host unreachable',
+                    'refused',
+                    'reset',
+                    'address unavailable',
+                    'unsupported family',
+                    'denied',
+                    'cancelled',
+                    'other',
+                  ].contains(dial['code']) &&
+                  const [0, 32, 128].contains(dial['addressBits']))
+                'dial': {
+                  for (final key in [
+                    'protocol',
+                    'source',
+                    'code',
+                    'addressBits',
+                  ])
+                    key: dial[key],
+                  for (final key in ['elapsedMs', 'linkAgeMs'])
+                    if (dial[key] is int && dial[key] >= 0) key: dial[key],
+                },
+              if (owners is int && owners >= 1 && owners <= 64)
+                'owners': owners,
+              if (targets is int && targets >= 1 && targets <= 64)
+                'targets': targets,
+              if (pool is Map)
+                'pool': {
+                  for (final key in const [
+                    'Opens',
+                    'Restored',
+                    'Allocations',
+                    'Evictions',
+                    'Exhausted',
+                    'StorageErrors',
+                    'Flushes',
+                  ])
+                    if (pool[key] is int && pool[key] >= 0) key: pool[key],
+                },
+              'ageMs': now - stamp,
+              'event': row['event'],
+              'count': count,
+            });
+          }
+        }
+      }
+    } on FileSystemException {
+      // No direct traffic recorded yet.
+    } on FormatException {
+      // An unreadable history must not block a live status export.
+    }
+    report['directEvents'] = events;
+    return utf8.encode(const JsonEncoder.withIndent('  ').convert(report));
+  }
+
   // Construct a new document. Never serialize raw core state or exception text.
-  Uint8List diagnostics(int build) {
-    final report = {
+  Map<String, dynamic> _report(int build) {
+    return {
       'schema': 1,
       'build': build,
       'online': online,
@@ -150,6 +306,5 @@ class ZeroTierStatus {
           {'ageMs': timestamp - e.timestamp, 'event': e.event},
       ],
     };
-    return utf8.encode(const JsonEncoder.withIndent('  ').convert(report));
   }
 }

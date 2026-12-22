@@ -143,9 +143,10 @@ class _ZeroTierNetworksViewState extends State<ZeroTierNetworksView>
         if (mounted && error != null) await App().tip(error);
       } else if (action == 'diagnostics') {
         final status = _status;
-        if (status == null) return;
-        final bytes = status.diagnostics(
+        final bytes = await ZeroTierStatus.exportDiagnostics(
+          await appPath.homeDirPath,
           int.tryParse(globalState.packageInfo.buildNumber) ?? 0,
+          status,
         );
         final path = await picker.saveFile('FlClashZT-diagnostics.json', bytes);
         if (mounted && path != null) {
@@ -223,7 +224,7 @@ class _ZeroTierNetworksViewState extends State<ZeroTierNetworksView>
             PopupMenuItem(
               glyph: AppGlyphs.info,
               label: _label(context, 'Export redacted diagnostics', '导出脱敏诊断日志'),
-              onPressed: status == null ? null : () => _action('diagnostics'),
+              onPressed: () => _action('diagnostics'),
             ),
           ],
         ),

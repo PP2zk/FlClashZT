@@ -4,6 +4,13 @@ import com.follow.clash.service.models.CIDR
 import java.net.InetAddress
 
 fun main() {
+    val leaving = UnderlayCandidate("old", true, true, 10, 1)
+    val replacement = UnderlayCandidate("new", true, false, 4, 2)
+    check(chooseUnderlay(emptyList<UnderlayCandidate<String>>()) == null)
+    check(chooseUnderlay(listOf(leaving)) == "old")
+    check(chooseUnderlay(listOf(leaving, replacement.copy(validated = false))) == "old")
+    check(chooseUnderlay(listOf(leaving, replacement)) == "new")
+    check(chooseUnderlay(listOf(replacement, leaving.copy(losing = false, priority = 0))) == "old")
     fun routes(vararg texts: String) = texts.map {
         CIDR(InetAddress.getByName(it.substringBefore('/')), it.substringAfter('/').toInt())
     }

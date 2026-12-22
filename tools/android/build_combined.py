@@ -122,9 +122,9 @@ def route_tun(root):
 	BypassProxy bool
 }
 
-func (th *TunHandler) resolveProxyBypass(source, target net.Addr) (int, bool) {
-	uid, owner := th.resolveOwner(source, target)
-	return uid, owner.BypassProxy && owner.PackageName != ""
+func (th *TunHandler) resolveProxyBypass(source, target net.Addr) sing_tun.Ownership {
+    uid, owner := th.resolveOwner(source, target)
+    return sing_tun.Ownership{UID: uid, HasPackage: owner.PackageName != "", Direct: owner.BypassProxy}
 }
 
 func (th *TunHandler) handleResolveProcess(source, target net.Addr) (int, string) {
@@ -148,12 +148,12 @@ func (th *TunHandler) resolveOwner(source, target net.Addr) (int, connectionOwne
 	return uid, owner""",
     ), (
         "func StopTun() {",
-        """func UpdateZeroTierNetwork(generation, network int64, addresses string) {
+        """func UpdateZeroTierNetwork(generation, network int64, addresses string, losing, internetV6 bool) {
 	defer recoverExport("updateZeroTierNetwork")
 	tunLock.Lock()
 	defer tunLock.Unlock()
 	if tunHandler != nil && tunHandler.generation == generation {
-		if tunHandler.apps != nil { tunHandler.apps.SetNetwork(uint64(network)) }
+		if tunHandler.apps != nil { tunHandler.apps.SetUnderlay(uint64(network), addresses, losing, internetV6) }
 		if tunHandler.overlay != nil { tunHandler.overlay.SetUnderlay(uint64(network), addresses) }
 	}
 }
@@ -191,8 +191,8 @@ func StopTun() {""",
     ))
     edit(root, "core/mobile/mobile.go", (
         "func StopTun() {",
-        """func UpdateZeroTierNetwork(generation, network int64, addresses string) {
-	core.UpdateZeroTierNetwork(generation, network, addresses)
+        """func UpdateZeroTierNetwork(generation, network int64, addresses string, losing, internetV6 bool) {
+	core.UpdateZeroTierNetwork(generation, network, addresses, losing, internetV6)
 }
 
 func UpdateAppAccess(enabled bool) { core.UpdateAppAccess(enabled) }
@@ -209,8 +209,8 @@ func StopTun() {""",
     ))
     edit(root, f"{CORE_KOTLIN}/Core.kt", (
         "    fun stopTun() = Mobile.stopTun()",
-        """    fun updateZeroTierNetwork(generation: Long, network: Long, addresses: String) =
-        Mobile.updateZeroTierNetwork(generation, network, addresses)
+        """    fun updateZeroTierNetwork(generation: Long, network: Long, addresses: String, losing: Boolean, internetV6: Boolean) =
+        Mobile.updateZeroTierNetwork(generation, network, addresses, losing, internetV6)
 
     fun updateAppAccess(enabled: Boolean) = Mobile.updateAppAccess(enabled)
 
@@ -246,7 +246,7 @@ def observe_zerotier_underlay(root):
     ), (
         "object NetworkObserver {",
         """object NetworkObserver {
-    private data class Underlay(val network: Network, val addresses: List<String>, val internetV6: Boolean)
+    private data class Underlay(val network: Network, val addresses: List<String>, val internetV6: Boolean, val losing: Boolean)
     @Volatile private var selectedUnderlay: Underlay? = null
     val internetV6: Boolean get() = selectedUnderlay?.internetV6 == true
     private var generation: Long? = null
@@ -263,19 +263,22 @@ def observe_zerotier_underlay(root):
     }
 
     private fun refreshUnderlay(force: Boolean = false) {
-        val selected = networkInfos.entries
-            .filter { it.value.priorityPenalty == 0 && it.value.capabilities != null }
-            .minWithOrNull(compareBy(
-                { it.value.capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) != true },
-                { networkPriority(it) },
-                { it.key.networkHandle },
-            ))
-            ?.let { Underlay(it.key, it.value.addresses, it.value.internetV6) }
+        val selected = chooseUnderlay(networkInfos.entries.mapNotNull { entry ->
+            val info = entry.value
+            val caps = info.capabilities ?: return@mapNotNull null
+            val losing = info.priorityPenalty > 0
+            UnderlayCandidate(
+                Underlay(entry.key, info.addresses, info.internetV6, losing),
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
+                losing, networkPriority(entry), entry.key.networkHandle,
+            )
+        })
         if (force || selected != selectedUnderlay) {
             selectedUnderlay = selected
             generation?.let {
                 Core.updateZeroTierNetwork(
                     it, selected?.network?.networkHandle ?: 0L, selected?.addresses.orEmpty().joinToString(","),
+                    selected?.losing == true, selected?.internetV6 == true,
                 )
             }
         }
@@ -539,6 +542,74 @@ def add_network_profiles(root, networks):
     ))
 
 
+def install_fakeip_leases(root):
+    """All Android DNS pools use the same lease rules, including memory-only profiles."""
+    base = Path("core/Clash.Meta")
+    pool = base / "component/fakeip/pool.go"
+    shutil.copyfile(HERE / "fakeip_leases.go", root / pool.with_name("flclashzt_leases.go"))
+    edit(root, pool, (
+        '\t"strings"', '\t"strings"\n\t"time"',
+    ), (
+        '\t"github.com/metacubex/mihomo/component/profile/cachefile"\n', '',
+    ), (
+        "type Pool struct {", "type Pool struct {\n\tmanaged *managedPool",
+    ), (
+        "type Options struct {", "type Options struct {\n\tManaged bool\n\tAnswerTTL int",
+    ), (
+        "func (p *Pool) Lookup(host string) netip.Addr {",
+        "func (p *Pool) Lookup(host string) netip.Addr {\n"
+        "\tif p.managed != nil { ip, _ := p.LookupChecked(host); return ip }",
+    ), (
+        "func (p *Pool) LookBack(ip netip.Addr) (string, bool) {",
+        "func (p *Pool) LookBack(ip netip.Addr) (string, bool) {\n"
+        "\tif p.managed != nil { return p.reverse(ip, true) }",
+    ), (
+        "func (p *Pool) Exist(ip netip.Addr) bool {",
+        "func (p *Pool) Exist(ip netip.Addr) bool {\n"
+        "\tif p.managed != nil { _, ok := p.reverse(ip, false); return ok }",
+    ), (
+        "func (p *Pool) CloneFrom(o *Pool) {",
+        "func (p *Pool) CloneFrom(o *Pool) {\n"
+        "\tif p.managed != nil || o.managed != nil { return }",
+    ), (
+        "func (p *Pool) FlushFakeIP() error {",
+        "func (p *Pool) FlushFakeIP() error {\n\tif p.managed != nil { return p.flushBook() }",
+    ), (
+        """	if options.Persistence {
+		pool.store = newCachefileStore(cachefile.Cache(), options.IPNet)
+	} else {
+		pool.store = newMemoryStore(options.Size)
+	}
+
+	pool.restoreState()""",
+        """	if options.Managed || options.Persistence {
+		hold := minimumHold
+		if options.AnswerTTL > 0 && uint64(options.AnswerTTL) <= 0xffffffff {
+			if ttl := time.Duration(options.AnswerTTL)*time.Second; ttl > hold { hold = ttl }
+		}
+		pool.managed = &managedPool{persistent: options.Persistence, hold: hold}
+	} else {
+		pool.store = newMemoryStore(options.Size)
+	}""",
+    ))
+    edit(root, base / "config/config.go", (
+        "Profile: RawProfile{\n\t\t\tStoreSelected: true,",
+        "Profile: RawProfile{\n\t\t\tStoreSelected: true,\n\t\t\tStoreFakeIP: true,",
+    ), *[(
+        f"IPNet:       dnsCfg.{field},\n\t\t\t\tSize:        1000,",
+        f"IPNet:       dnsCfg.{field},\n\t\t\t\tManaged: true,\n\t\t\t\tAnswerTTL: cfg.FakeIPTTL,",
+    ) for field in ("FakeIPRange", "FakeIPRange6")])
+    edit(root, base / "dns/middleware.go", *[(
+        f"ip := {name}.Lookup(host)",
+        f"ip, err := {name}.LookupChecked(host)\n\t\t\t\tif err != nil {{ return nil, err }}",
+    ) for name in ("fakePool", "fakePool6")])
+    edit(root, base / "dns/enhancer.go", (
+        "if mapping := h.mapping; mapping != nil {\n\t\tif host, existed := h.mapping.Get(ip);",
+        "if h.IsFakeIP(ip) { return \"\", false }\n"
+        "\tif mapping := h.mapping; mapping != nil {\n\t\tif host, existed := h.mapping.Get(ip);",
+    ))
+
+
 def proxy_access_control(root):
     service = root / VPN_KOTLIN
     shutil.copyfile(HERE / "ProxyAccessControl.kt", service.with_name("ProxyAccessControl.kt"))
@@ -609,7 +680,8 @@ def proxy_access_control(root):
     ))
     shutil.copyfile(HERE / "physical_android.go", root / "core/tun/physical_android.go")
     sing = "core/Clash.Meta/listener/sing_tun"
-    shutil.copyfile(HERE / "app_router.go", root / sing / "app_router.go")
+    for name in ("app_router.go", "direct_dns.go", "direct_health.go"):
+        shutil.copyfile(HERE / name, root / sing / name)
     edit(root, "core/tun/tun.go", (
         "func Start(fd int, stack, address, dns, rawOptions string) *sing_tun.Listener {",
         "func Start(fd int, stack, address, dns, rawOptions string, apps *sing_tun.AppRouter) *sing_tun.Listener {",
@@ -771,6 +843,7 @@ def configure_backup(root):
     xml.mkdir(parents=True, exist_ok=True)
     excludes = (
         ("file", "embedded-zerotier"),
+        ("file", "cache.db"),
         ("file", "zerotier-networks.json"),
         ("external", "zt-diagnostics"),
     )
@@ -976,6 +1049,7 @@ def apply_patches(app, zt, *, networks, lan_diagnostics, application_id):
     shutil.copyfile(zt / "include/ZeroTierOne.h", bridge / "include/ZeroTierOne.h")
     add_network_profiles(app, networks)
     route_tun(app)
+    install_fakeip_leases(app)
     proxy_access_control(app)
     if lan_diagnostics:
         add_lan_diagnostics(app, zt)
@@ -1018,6 +1092,7 @@ def prepare(args):
             for path in [Path(__file__).resolve(), HERE / "start_combined.go", HERE / "CMakeLists.txt", HERE / "lan_probe.cpp",
                          HERE / "ZeroTierNetworks.kt", *(HERE / name for name in PROFILE_FILES), HERE / "ProxyAccessControl.kt",
                          HERE / "QuickLaunch.kt", HERE / "TunRoutes.kt", HERE / "app_router.go", HERE / "physical_android.go",
+                         HERE / "direct_dns.go", HERE / "direct_health.go", HERE / "fakeip_leases.go",
                          *sorted((HERE / "overlay").iterdir()),
                          *(sorted((HERE / "diagnostics").iterdir()) if args.lan_diagnostics else [])]
             if path.is_file()
