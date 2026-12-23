@@ -18,7 +18,7 @@ Choose a non-existent output directory. Reuse SDK and dependency caches between 
 - `--prepare-only` generates sources without compiling. Local Git inputs are supported via `--flclash-source`, `--mihomo-source`, `--prism-source` and `--zerotier-source`. Supply absolute paths containing the exact pinned commits.
 - Verified builds remove selected staging files while keeping outputs, symbols, mappings, source trees and reusable caches. Use `--keep-intermediates` for inspection.
 - Preview-only network seeds embed configuration in the app. Optional `--lan-diagnostics` records sensitive endpoint data. Both are off by default. Redact logs, network IDs, addresses, node identities and subscription details when reporting issues.
-- [Android CI](.github/workflows/android.yml) runs generator, LAN cache and Go routing tests and builds a preview on pushes, pull requests and manual dispatch. It prints the checksum without publishing artifacts or using release secrets.
+- [Android CI](.github/workflows/android.yml) runs generator, LAN cache and Go routing tests and builds a preview on pushes and pull requests unless only Markdown or `docs/` files change. Manual dispatch always runs the full job. It prints the checksum without publishing artifacts or using release secrets.
 
 ### Install on a test phone
 
@@ -64,6 +64,12 @@ Sign only a trusted local build from a clean checkout. The manifest records sour
 Inspect `assets/flclashzt-licenses/` inside the APK. The builder records notice hashes in `sources.json`. Both packaging and offline signing verify these files and the reviewed font binaries. To sign a candidate created before these checks, rebuild it with the updated generator first.
 
 A successful build and signature check do not establish redistribution rights. Review the [source and asset checklist](THIRD_PARTY_NOTICES.md) before sharing binaries. The generated tree contains third-party materials beyond the files tracked in this repository. Keep raw build logs private. They can contain environment values and personal paths.
+
+### GitHub release checks
+
+A tag push checks the Android workflow for the exact commit on the default branch. It can wait up to 20 minutes for an active push run. Only a successful run with a successful `verify` job qualifies. A missing run, failed check, timeout or API error starts a full preview. A preview result never replaces release signing or artifact verification.
+
+After publishing, verify the tag, latest release, anonymous downloads, checksums and stable links. Report the release immediately with links to pending Actions runs. Leave those checks running on GitHub in the background. Review failures separately without replacing published files.
 
 ### GitHub release notes
 
