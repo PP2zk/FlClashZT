@@ -141,6 +141,9 @@ class ZeroTierStatus {
       'owner unknown',
       'TCP handover retry',
       'IPv6 capability changed',
+      'UDP classification delayed',
+      'UDP ownership conflict',
+      'TCP candidate',
       'UDP unverified flow cancelled',
       'UDP owner or policy changed',
       for (final protocol in ['TCP', 'UDP']) ...[
@@ -196,6 +199,7 @@ class ZeroTierStatus {
                 count < 1)
               continue;
             final pool = row['pool'];
+            final owner = row['owner'];
             final dial = row['dial'];
             final dns = row['dns'];
             final owners = row['owners'];
@@ -217,10 +221,33 @@ class ZeroTierStatus {
                   for (final key in ['nativeMs', 'queueMs', 'joins'])
                     if (dns[key] is int && dns[key] >= 0) key: dns[key],
                 },
+              if (owner is Map &&
+                  const [
+                    '',
+                    'unknown',
+                    'package',
+                    'permission',
+                    'unavailable',
+                    'bridge',
+                    'changed',
+                  ].contains(owner['reason']) &&
+                  const [
+                    'direct',
+                    'normal',
+                    'blocked',
+                  ].contains(owner['route']) &&
+                  owner['hadFlow'] is bool)
+                'owner': {
+                  for (final key in ['reason', 'route', 'hadFlow'])
+                    key: owner[key],
+                  for (final key in ['queueMs', 'retries', 'tuples'])
+                    if (owner[key] is int && owner[key] >= 0) key: owner[key],
+                },
               if (dial is Map &&
                   const ['TCP', 'UDP'].contains(dial['protocol']) &&
                   const ['literal', 'resolved'].contains(dial['source']) &&
                   const [
+                    'success',
                     'timeout',
                     'network unreachable',
                     'host unreachable',

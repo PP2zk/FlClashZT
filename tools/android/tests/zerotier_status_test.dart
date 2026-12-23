@@ -126,6 +126,15 @@ Future<void> main() async {
           'event': 'UDP UID unknown recovered',
           'count': 1,
           'dial': {'code': marker},
+          'owner': {
+            'reason': 'permission',
+            'route': 'normal',
+            'hadFlow': true,
+            'queueMs': 52,
+            'retries': 2,
+            'tuples': 3,
+            'uid': marker,
+          },
         },
         {'timestampMs': now, 'event': marker, 'count': 2},
         {
@@ -141,6 +150,20 @@ Future<void> main() async {
             'queueMs': 0,
             'domain': marker,
           },
+        },
+        {
+          'timestampMs': now,
+          'event': 'TCP candidate',
+          'count': 1,
+          'dial': {
+            'protocol': 'TCP',
+            'source': 'resolved',
+            'code': 'success',
+            'addressBits': 32,
+            'elapsedMs': 200,
+            'host': marker,
+          },
+          'owner': {'reason': marker, 'route': 'normal', 'hadFlow': true},
         },
         {
           'timestampMs': now,
@@ -163,7 +186,11 @@ Future<void> main() async {
     );
     final events = jsonDecode(offline)['directEvents'];
     check(
-      events.length == 4 &&
+      events.length == 5 &&
+          events[1]['owner'].length == 6 &&
+          events[1]['owner']['tuples'] == 3 &&
+          events[3]['dial']['code'] == 'success' &&
+          !events[3].containsKey('owner') &&
           events[2]['dns']['joins'] == 4 &&
           events[2]['dns']['late'] == true &&
           events[2]['dns'].length == 6 &&

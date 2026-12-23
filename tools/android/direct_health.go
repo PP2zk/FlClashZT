@@ -32,7 +32,17 @@ type dnsDetails struct {
 	Result   string `json:"result"`
 	Late     bool   `json:"late"`
 }
+type ownerDetails struct {
+	recovered bool
+	Reason    string `json:"reason"`
+	Route     string `json:"route"`
+	Wait      int64  `json:"queueMs"`
+	Retries   int    `json:"retries"`
+	HadFlow   bool   `json:"hadFlow"`
+	Tuples    int    `json:"tuples"`
+}
 type directEvent struct {
+	Owner   *ownerDetails     `json:"owner,omitempty"`
 	DNS     *dnsDetails       `json:"dns,omitempty"`
 	Dial    *dialDetails      `json:"dial,omitempty"`
 	Owners  int               `json:"owners,omitempty"`
@@ -43,6 +53,7 @@ type directEvent struct {
 	Count   int               `json:"count"`
 }
 type directHealth struct {
+	tuples map[udpTuple]struct{}
 	// Bounded transient sets for one burst. Only their sizes are serialized.
 	owners     map[int]struct{}
 	targets    map[netip.Addr]struct{}
@@ -198,12 +209,12 @@ func sameDial(a, b *dialDetails) bool {
 	return a.Code == b.Code && a.Protocol == b.Protocol && a.Source == b.Source && a.Family == b.Family
 }
 func (h *directHealth) addDetails(name string, d *dialDetails) {
-	h.appendEvent(name, d, nil)
+	h.appendEvent(name, d, nil, nil)
 }
 func (h *directHealth) dns(detail dnsDetails) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.appendEvent("physical DNS attempt", nil, &detail)
+	h.appendEvent("physical DNS attempt", nil, &detail, nil)
 }
 func sameDNS(a, b *dnsDetails) bool {
 	if a == nil || b == nil {
@@ -211,13 +222,50 @@ func sameDNS(a, b *dnsDetails) bool {
 	}
 	return a.Attempt == b.Attempt && a.Late == b.Late && a.Result == b.Result
 }
-func (h *directHealth) appendEvent(name string, d *dialDetails, dns *dnsDetails) {
+func (h *directHealth) ownerEvent(k udpTuple, info *ownerDetails) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.dirty == nil {
+		return
+	}
+	name := "UDP UID unknown"
+	switch info.Reason {
+	case "":
+		name = "UDP classification delayed"
+	case "package":
+		name = "UDP package unknown"
+	case "changed":
+		name = "UDP ownership conflict"
+	}
+	if info.Reason != "" && info.Reason != "changed" && info.recovered {
+		name += " recovered"
+	}
+	h.appendEvent(name, nil, nil, info)
+	if h.tuples == nil {
+		h.tuples = make(map[udpTuple]struct{})
+	}
+	if len(h.tuples) < 64 {
+		h.tuples[k] = struct{}{}
+	}
+	e := h.events[len(h.events)-1].Owner
+	e.Tuples = len(h.tuples)
+	if info.Wait > e.Wait {
+		e.Wait = info.Wait
+	}
+}
+func sameOwner(a, b *ownerDetails) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.Reason == b.Reason && a.Route == b.Route && a.HadFlow == b.HadFlow && a.Retries == b.Retries
+}
+func (h *directHealth) appendEvent(name string, d *dialDetails, dns *dnsDetails, owner *ownerDetails) {
 	if h.dirty == nil {
 		return
 	}
 	now := time.Now().UnixMilli()
 	n := len(h.events)
-	if !h.fresh && n > 0 && h.events[n-1].Name == name && sameDial(h.events[n-1].Dial, d) && sameDNS(h.events[n-1].DNS, dns) && now-h.events[n-1].Time < 5000 && now >= h.events[n-1].Time {
+	if name != "TCP candidate" && !h.fresh && n > 0 && h.events[n-1].Name == name && sameDial(h.events[n-1].Dial, d) && sameDNS(h.events[n-1].DNS, dns) && sameOwner(h.events[n-1].Owner, owner) && now-h.events[n-1].Time < 5000 && now >= h.events[n-1].Time {
 		h.events[n-1].Count++
 	} else {
 		if n == historyLimit {
@@ -226,7 +274,8 @@ func (h *directHealth) appendEvent(name string, d *dialDetails, dns *dnsDetails)
 		h.fresh = false
 		h.owners = nil
 		h.targets = nil
-		h.events = append(h.events, directEvent{Time: now, Name: name, Count: 1, Dial: d, DNS: dns})
+		h.tuples = nil
+		h.events = append(h.events, directEvent{Owner: owner, Time: now, Name: name, Count: 1, Dial: d, DNS: dns})
 	}
 	select {
 	case h.dirty <- struct{}{}:
@@ -262,6 +311,7 @@ func (h *directHealth) write(path string) {
 			if n := len(h.events); n > 0 && time.Now().UnixMilli()-h.events[n-1].Time >= 5000 {
 				h.owners = nil
 				h.targets = nil
+				h.tuples = nil
 			}
 			h.mu.Unlock()
 		case <-h.stop:

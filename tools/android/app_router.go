@@ -31,7 +31,9 @@ type AppRouter struct {
 	mu       sync.Mutex
 	state    atomic.Pointer[appState]
 	flows    map[udpTuple]*appFlow
-	queues   [4]chan appPacket
+	lanes    map[udpTuple]*ownerLane
+	queued   int
+	lookups  chan struct{}
 	failures atomic.Uint64
 	health   directHealth
 	losing   bool
@@ -69,15 +71,8 @@ func NewAppRouter(enabled, public6 bool, owner func(net.Addr, net.Addr) Ownershi
 	r := &AppRouter{owner: owner, dial: dial, public6: public6, flows: make(map[udpTuple]*appFlow)}
 	r.ctx, r.cancel = context.WithCancel(context.Background())
 	r.resetLocked(&appState{enabled: enabled})
-	for i := range r.queues {
-		q := make(chan appPacket, 128)
-		r.queues[i] = q
-		go func() {
-			for p := range q {
-				r.send(p)
-			}
-		}()
-	}
+	r.lanes = make(map[udpTuple]*ownerLane)
+	r.lookups = make(chan struct{}, 4)
 	return r
 }
 
@@ -152,9 +147,6 @@ func (r *AppRouter) Close() {
 	r.cancel()
 	r.health.close()
 	r.resetLocked(&appState{})
-	for _, q := range r.queues {
-		close(q)
-	}
 }
 
 var (
@@ -191,38 +183,6 @@ func (r *AppRouter) blocked(ip netip.Addr) bool { return ip.Unmap().Is6() && !r.
 type Ownership struct {
 	UID                int
 	HasPackage, Direct bool
-}
-
-// Android already retries a negative UID after 4 ms. Retry the whole
-// classification once, preserving the UID if only the package was missing.
-func (r *AppRouter) classify(s *appState, protocol string, src, dst net.Addr) (int, bool) {
-	first := r.owner(src, dst)
-	if first.UID >= 0 && first.HasPackage {
-		return first.UID, first.Direct
-	}
-	kind := " UID unknown"
-	if first.UID >= 0 {
-		kind = " package unknown"
-	}
-	select {
-	case <-s.ctx.Done():
-		return -1, false
-	case <-time.After(8 * time.Millisecond):
-	}
-	next := r.owner(src, dst)
-	if next.UID >= 0 && next.HasPackage {
-		if first.UID >= 0 && first.UID != next.UID {
-			r.health.event(protocol + " owner changed during lookup")
-			return -1, false
-		}
-		r.health.event(protocol + kind + " recovered")
-		return next.UID, next.Direct
-	}
-	if next.UID >= 0 {
-		kind = " package unknown"
-	}
-	r.health.event(protocol + kind)
-	return -1, false
 }
 
 func (r *AppRouter) tcp(conn net.Conn, m M.Metadata) (bool, error) {
@@ -296,35 +256,7 @@ func (r *AppRouter) tcp(conn net.Conn, m M.Metadata) (bool, error) {
 	return false, nil
 }
 
-// Keep Android binder calls off gVisor's receive loop. Each source port
-// stays on one worker. A reused UDP tuple is not proof of the sender's UID.
-func (r *AppRouter) enqueue(p appPacket) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.ctx.Err() != nil {
-		p.data.Release()
-		return
-	}
-	select {
-	case r.queues[int(p.meta.Source.Port)%len(r.queues)] <- p:
-	default:
-		p.data.Release()
-		r.report("UDP classification queue full")
-	}
-}
-
-func (r *AppRouter) send(p appPacket) {
-	if r.ctx.Err() != nil {
-		p.data.Release()
-		return
-	}
-	s := r.state.Load()
-	m := p.meta
-	k := udpTuple{m.Source.AddrPort(), m.Destination.AddrPort()}
-	uid, direct := -1, false
-	if s.enabled {
-		uid, direct = r.classify(s, "UDP", m.Source.Unwrap().UDPAddr(), m.Destination.Unwrap().UDPAddr())
-	}
+func (r *AppRouter) dispatch(s *appState, k udpTuple, p appPacket, uid int, direct bool, info *ownerDetails) {
 	r.mu.Lock()
 	// A policy/link reset can run while Android is resolving this tuple.
 	// Check under the same lock that owns the flow map.
@@ -334,6 +266,22 @@ func (r *AppRouter) send(p appPacket) {
 		return
 	}
 	flow := r.flows[k]
+	if info != nil {
+		info.HadFlow = flow != nil
+		if info.Retries > 0 && flow != nil && uid >= 0 && flow.uid != uid {
+			info.Reason = "changed"
+			uid, direct = -1, false
+		}
+		switch {
+		case direct && uid >= 0:
+			info.Route = "direct"
+		case r.blocked(k.dst.Addr()):
+			info.Route = "blocked"
+		default:
+			info.Route = "normal"
+		}
+		r.health.ownerEvent(k, info)
+	}
 	if flow != nil && (!direct || flow.uid != uid) {
 		if uid < 0 {
 			r.health.event("UDP unverified flow cancelled")

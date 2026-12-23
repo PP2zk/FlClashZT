@@ -316,7 +316,7 @@ func TestAndroidSilentUDP(t *testing.T) {
 	r.SetNetwork(1, "a", false)
 	m := request("192.0.2.1:443")
 	send := func() {
-		r.send(appPacket{meta: m, data: buf.As([]byte{42}), init: func(network.PacketConn) network.PacketWriter { return make(responder, 1) }})
+		r.enqueue(appPacket{meta: m, data: buf.As([]byte{42}), init: func(network.PacketConn) network.PacketWriter { return make(responder, 1) }})
 		select {
 		case <-sent:
 		case <-time.After(time.Second):
@@ -603,7 +603,7 @@ func TestAndroidLinkOrderAndHealth(t *testing.T) {
 }
 
 func TestAndroidPackageRetry(t *testing.T) {
-	seq := []Ownership{{42, false, false}, {42, true, true}, {UID: -1}, {UID: -1}, {42, false, false}, {43, true, true}}
+	seq := []Ownership{{42, false, false}, {42, true, true}, {UID: -1}, {UID: -1}, {UID: -1}, {42, false, false}, {43, true, true}}
 	r := NewAppRouter(true, true, func(net.Addr, net.Addr) Ownership { u := seq[0]; seq = seq[1:]; return u }, nil)
 	defer r.Close()
 	r.StartDiagnostics(t.TempDir())
@@ -618,7 +618,7 @@ func TestAndroidPackageRetry(t *testing.T) {
 	}
 	r.health.mu.Lock()
 	defer r.health.mu.Unlock()
-	if r.health.events[0].Name != "TCP package unknown recovered" || r.health.events[1].Name != "UDP UID unknown" {
+	if r.health.events[0].Name != "TCP package unknown recovered" || r.health.events[1].Name != "UDP owner changed during lookup" {
 		t.Fatal(r.health.events)
 	}
 }
@@ -887,4 +887,268 @@ func TestAndroidDNSProductionBudget(t *testing.T) {
 	close(gate)
 	awaitDNS(t, &d, 0, 0)
 	gate = nil
+}
+
+func TestAndroidOwnerBurstIsolation(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	r := NewAppRouter(true, true, func(_, dst net.Addr) Ownership {
+		if dst.(*net.UDPAddr).Port == 80 {
+			return Ownership{UID: 7, HasPackage: true}
+		}
+		if calls.Add(1) == 1 {
+			close(entered)
+			<-release
+		}
+		return Ownership{UID: -1}
+	}, nil)
+	r.StartDiagnostics(t.TempDir())
+	defer r.Close()
+	results := make(chan int, 13)
+	send := func(i int, dst string) {
+		b := buf.As([]byte{1})
+		r.enqueue(appPacket{meta: request(dst), data: b, normal: func() { b.Release(); results <- i }})
+	}
+	send(0, "192.0.2.1:443")
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("no classification")
+	}
+	for i := 1; i < 12; i++ {
+		send(i, "192.0.2.1:443")
+	}
+	send(12, "192.0.2.1:80")
+	select {
+	case got := <-results:
+		if got != 12 {
+			t.Error("another tuple blocked", got)
+		}
+	case <-time.After(time.Second):
+		t.Error("same source port blocked")
+	}
+	close(release)
+	for i := 0; i < 12; i++ {
+		select {
+		case got := <-results:
+			if got != i {
+				t.Fatal("packet order", got, i)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("missing packet", i)
+		}
+	}
+	if calls.Load() != 14 {
+		t.Fatal("expected 12 fresh checks and one pair of retries", calls.Load())
+	}
+	r.health.mu.Lock()
+	defer r.health.mu.Unlock()
+	var count int
+	for _, e := range r.health.events {
+		if e.Name == "UDP UID unknown" {
+			count += e.Count
+			if e.Owner == nil || e.Owner.Tuples != 1 || e.Owner.Route != "normal" || e.Owner.HadFlow {
+				t.Fatal("incorrect outcome", e)
+			}
+		}
+	}
+	if count != 12 {
+		t.Fatal(count)
+	}
+}
+
+func TestAndroidOwnerReset(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	var stale atomic.Int32
+	r := NewAppRouter(true, true, func(_, dst net.Addr) Ownership {
+		close(entered)
+		<-release
+		return Ownership{UID: 8, HasPackage: true, Direct: true}
+	}, nil)
+	defer r.Close()
+	r.enqueue(appPacket{meta: request("192.0.2.1:443"), data: buf.As([]byte{1}), normal: func() { stale.Add(1) }, init: func(network.PacketConn) network.PacketWriter { stale.Add(1); return nil }})
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("missing callback")
+	}
+	r.SetNetwork(2, "", false)
+	close(release)
+	until := time.Now().Add(time.Second)
+	for {
+		r.mu.Lock()
+		empty := r.queued == 0 && len(r.lanes) == 0
+		r.mu.Unlock()
+		if empty {
+			break
+		}
+		if time.Now().After(until) {
+			t.Fatal("stale lane retained")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if stale.Load() != 0 {
+		t.Fatal("stale packet escaped")
+	}
+}
+
+func TestAndroidTCPStagger(t *testing.T) {
+	var d DirectDNS
+	ips := []netip.Addr{netip.MustParseAddr("2001:db8::1"), netip.MustParseAddr("192.0.2.1")}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	first, second := net.Pipe()
+	defer second.Close()
+	a, b := net.Pipe()
+	defer b.Close()
+	start := time.Now()
+	winner, err := d.raceTCP(ctx, ips, func(c context.Context, ip netip.Addr) (net.Conn, error) {
+		if ip.Is6() {
+			<-c.Done()
+			return first, nil
+		}
+		return a, nil
+	}, 15*time.Millisecond)
+	if err != nil || winner != a || time.Since(start) < 15*time.Millisecond {
+		t.Fatal("wrong winner", err)
+	}
+	defer winner.Close()
+	second.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := second.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatal("late socket retained", err)
+	}
+	var calls atomic.Int32
+	fail := func(context.Context, netip.Addr) (net.Conn, error) { calls.Add(1); return nil, syscall.ECONNREFUSED }
+	if _, err := d.raceTCP(ctx, ips, fail, 2*time.Second); !errors.Is(err, syscall.ECONNREFUSED) || calls.Load() != 2 {
+		t.Fatal("fast fallback", err)
+	}
+	if _, err := d.DialTCP(ctx, nil, fail); !errors.Is(err, errDNS) {
+		t.Fatal("empty", err)
+	}
+	cancel()
+	if _, err := d.DialTCP(ctx, ips, fail); !errors.Is(err, context.Canceled) || calls.Load() != 2 {
+		t.Fatal("cancel", err)
+	}
+}
+
+func TestAndroidTCPCapAndDeadline(t *testing.T) {
+	var d DirectDNS
+	var active, started atomic.Int32
+	ips := make([]netip.Addr, 16)
+	for i := range ips {
+		ips[i] = netip.MustParseAddr("192.0.2.1")
+	}
+	ctx, stop := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer stop()
+	_, err := d.raceTCP(ctx, ips, func(c context.Context, ip netip.Addr) (net.Conn, error) {
+		started.Add(1)
+		if active.Add(1) > 2 {
+			t.Error("parallelism exceeded")
+		}
+		defer active.Add(-1)
+		<-c.Done()
+		return nil, c.Err()
+	}, time.Millisecond)
+	if !errors.Is(err, context.DeadlineExceeded) || started.Load() != 2 {
+		t.Fatal("deadline", err, started.Load())
+	}
+}
+
+func TestAndroidOwnerConflictAndPrivacy(t *testing.T) {
+	for _, tc := range []struct {
+		code   int
+		reason string
+	}{{-1, "unknown"}, {-2, "permission"}, {-3, "unavailable"}, {-4, "bridge"}} {
+		if ownerReason(Ownership{UID: tc.code}) != tc.reason {
+			t.Fatal(tc)
+		}
+	}
+	dir := t.TempDir()
+	var calls atomic.Int32
+	r := NewAppRouter(true, true, func(_, _ net.Addr) Ownership {
+		if calls.Add(1) == 1 {
+			return Ownership{UID: -1}
+		}
+		return Ownership{UID: 56789123, HasPackage: true, Direct: true}
+	}, nil)
+	r.StartDiagnostics(dir)
+	m := request("192.0.2.1:443")
+	k := udpTuple{m.Source.AddrPort(), m.Destination.AddrPort()}
+	cancelled, normal := make(chan struct{}), make(chan struct{})
+	r.flows[k] = &appFlow{uid: 12345678, cancel: func() { close(cancelled) }}
+	b := buf.As([]byte{1})
+	r.enqueue(appPacket{meta: m, data: b, normal: func() { b.Release(); close(normal) }})
+	select {
+	case <-normal:
+	case <-time.After(time.Second):
+		t.Fatal("stale flow bypass")
+	}
+	select {
+	case <-cancelled:
+	default:
+		t.Fatal("old flow still present")
+	}
+	r.Close()
+	raw, err := os.ReadFile(filepath.Join(dir, "embedded-zerotier", "direct-health.json"))
+	var rows []directEvent
+	if err != nil || json.Unmarshal(raw, &rows) != nil || len(rows) != 2 || rows[0].Owner == nil || rows[0].Owner.Reason != "changed" || !rows[0].Owner.HadFlow || rows[0].Owner.Route != "normal" {
+		t.Fatal(string(raw), err)
+	}
+	for _, secret := range []string{":12345678,", ":56789123,", "192.0.2.1", "172.19.0.1", ":45678,"} {
+		if bytes.Contains(raw, []byte(secret)) {
+			t.Fatal("private tuple exported")
+		}
+	}
+}
+
+func TestAndroidTCPFirstAndSimultaneousSuccess(t *testing.T) {
+	for _, both := range []bool{false, true} {
+		var d DirectDNS
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ips := []netip.Addr{netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("2001:db8::1")}
+		a, b := net.Pipe()
+		c, e := net.Pipe()
+		var calls atomic.Int32
+		ready := make(chan struct{})
+		delay := time.Second
+		if both {
+			delay = time.Millisecond
+		}
+		conn, err := d.raceTCP(ctx, ips, func(attempt context.Context, ip netip.Addr) (net.Conn, error) {
+			calls.Add(1)
+			if ip == ips[0] {
+				if both {
+					select {
+					case <-ready:
+					case <-attempt.Done():
+						return nil, attempt.Err()
+					}
+				}
+				return a, nil
+			}
+			close(ready)
+			return c, nil
+		}, delay)
+		if err != nil || conn == nil {
+			t.Fatal(err)
+		}
+		if !both && (calls.Load() != 1 || conn != a) {
+			t.Fatal("unnecessary second dial")
+		}
+		if both {
+			other := e
+			if conn == c {
+				other = b
+			}
+			other.SetReadDeadline(time.Now().Add(time.Second))
+			if _, err := other.Read(make([]byte, 1)); err != io.EOF {
+				t.Fatal("extra connection", err)
+			}
+		}
+		cancel()
+		a.Close()
+		b.Close()
+		c.Close()
+		e.Close()
+	}
 }

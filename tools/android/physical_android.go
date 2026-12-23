@@ -79,6 +79,11 @@ func PhysicalDialer(protect func(int) bool) func(context.Context, *sing_tun.Dire
 			return failure
 		}}
 		dns.Order(ips)
+		if protocol == "tcp" && len(ips) > 1 {
+			return dns.DialTCP(ctx, ips, func(attempt context.Context, ip netip.Addr) (net.Conn, error) {
+				return d.DialContext(attempt, "tcp", net.JoinHostPort(ip.String(), strconv.Itoa(int(port))))
+			})
+		}
 		for i, ip := range ips {
 			d.Timeout = 0
 			if i+1 < len(ips) {

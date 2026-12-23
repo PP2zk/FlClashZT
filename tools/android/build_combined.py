@@ -135,11 +135,11 @@ func (th *TunHandler) handleResolveProcess(source, target net.Addr) (int, string
 func (th *TunHandler) resolveOwner(source, target net.Addr) (int, connectionOwner) {""",
     ), (
         'if th.listener == nil || th.callbacks == nil {\n\t\treturn -1, ""',
-        "if th.callbacks == nil || source == nil || target == nil {\n\t\treturn -1, connectionOwner{}",
+        "if th.callbacks == nil || source == nil || target == nil {\n\t\treturn -3, connectionOwner{}",
     ), (
         'if uid < 0 {\n\t\treturn -1, ""\n\t}\n\treturn uid, th.callbacks.ResolvePackage(uid)',
         """if uid < 0 {
-		return -1, connectionOwner{}
+		return uid, connectionOwner{}
 	}
 	var owner connectionOwner
 	if err := json.Unmarshal([]byte(th.callbacks.ResolvePackage(uid)), &owner); err != nil {
@@ -190,6 +190,9 @@ func ReplaceZeroTierTun(generation int64, fd int32, routes string) bool {
 func StopTun() {""",
     ))
     edit(root, "core/mobile/mobile.go", (
+        "uid, err := c.handler.ResolveUid(int32(protocol), source, target)\n\tif err != nil {\n\t\treturn -1",
+        "uid, err := c.handler.ResolveUid(int32(protocol), source, target)\n\tif err != nil {\n\t\treturn -4",
+    ), (
         "func StopTun() {",
         """func UpdateZeroTierNetwork(generation, network int64, addresses string, losing, internetV6 bool) {
 	core.UpdateZeroTierNetwork(generation, network, addresses, losing, internetV6)
@@ -619,13 +622,15 @@ def proxy_access_control(root):
     private fun resolveUid(protocol: Int, source: InetSocketAddress, target: InetSocketAddress): Int {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return -1
         return try {
-            val first = connectivity?.getConnectionOwnerUid(protocol, source, target) ?: -1
-            if (first >= 0) first else {
+            val manager = connectivity ?: return -3
+            val first = manager.getConnectionOwnerUid(protocol, source, target)
+            // UDP retries run outside the shared Android lookup slots.
+            if (first >= 0 || protocol == android.system.OsConstants.IPPROTO_UDP) first else {
                 android.os.SystemClock.sleep(4)
-                connectivity?.getConnectionOwnerUid(protocol, source, target) ?: -1
+                manager.getConnectionOwnerUid(protocol, source, target)
             }
         } catch (_: SecurityException) {
-            -1
+            -2
         }
     }
 
@@ -680,7 +685,7 @@ def proxy_access_control(root):
     ))
     shutil.copyfile(HERE / "physical_android.go", root / "core/tun/physical_android.go")
     sing = "core/Clash.Meta/listener/sing_tun"
-    for name in ("app_router.go", "direct_dns.go", "direct_health.go"):
+    for name in ("app_router.go", "direct_dns.go", "direct_health.go", "udp_owner.go", "tcp_dial.go"):
         shutil.copyfile(HERE / name, root / sing / name)
     edit(root, "core/tun/tun.go", (
         "func Start(fd int, stack, address, dns, rawOptions string) *sing_tun.Listener {",
@@ -1092,6 +1097,7 @@ def prepare(args):
             for path in [Path(__file__).resolve(), HERE / "start_combined.go", HERE / "CMakeLists.txt", HERE / "lan_probe.cpp",
                          HERE / "ZeroTierNetworks.kt", *(HERE / name for name in PROFILE_FILES), HERE / "ProxyAccessControl.kt",
                          HERE / "QuickLaunch.kt", HERE / "TunRoutes.kt", HERE / "app_router.go", HERE / "physical_android.go",
+                         HERE / "udp_owner.go", HERE / "tcp_dial.go",
                          HERE / "direct_dns.go", HERE / "direct_health.go", HERE / "fakeip_leases.go",
                          *sorted((HERE / "overlay").iterdir()),
                          *(sorted((HERE / "diagnostics").iterdir()) if args.lan_diagnostics else [])]
