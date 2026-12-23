@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"slices"
 	"time"
+
+	"github.com/fsnotify/fsnotify"
 )
 
 type runtimeStatus struct {
@@ -160,16 +162,42 @@ func (f *statusFeed) run(dir string) {
 	request := filepath.Join(dir, "status.request")
 	_ = os.Remove(name)
 	defer os.Remove(name)
-	tick := time.NewTicker(time.Second)
-	defer tick.Stop()
-	published := false
+	// Watch the directory before checking the lease so a UI request cannot
+	// fall between startup and subscription. Retain polling on watch failure.
+	var events <-chan fsnotify.Event
+	var failures <-chan error
+	watcher, err := fsnotify.NewWatcher()
+	if err == nil {
+		defer watcher.Close()
+		if watcher.Add(dir) == nil {
+			events, failures = watcher.Events, watcher.Errors
+		}
+	}
+	timer := time.NewTimer(0)
+	defer timer.Stop()
+	published, active := false, false
 	for {
 		select {
 		case <-f.stop:
 			return
-		case <-tick.C:
+		case e, ok := <-events:
+			if !ok {
+				events, failures = nil, nil
+			} else if active || e.Name != request {
+				continue
+			}
+		case <-failures:
+			// A dropped event can hide the first request. Recheck now and
+			// fall back to bounded polling for this generation.
+			events, failures = nil, nil
+			_ = watcher.Close()
+		case <-timer.C:
 		}
-		if !statusRequested(request) {
+		active = statusRequested(request)
+		if active || events == nil {
+			timer.Reset(time.Second)
+		}
+		if !active {
 			if published {
 				_ = os.Remove(name)
 				published = false

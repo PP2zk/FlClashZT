@@ -22,6 +22,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -284,73 +285,166 @@ func TestAndroidLiveRelay(t *testing.T) {
 	}
 }
 
-type shortRead struct {
-	net.Conn
-	renew chan struct{}
-}
-
-func (s shortRead) SetReadDeadline(t time.Time) error {
-	s.renew <- struct{}{}
-	return s.Conn.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
-}
-func TestAndroidSilentUDP(t *testing.T) {
+// Exercise the real one-minute deadlines without waiting on wall time.
+func TestAndroidUDPWindows(t *testing.T) {
 	useMapper(t)
-	renew := make(chan struct{}, 32)
-	sent := make(chan struct{}, 32)
-	r := NewAppRouter(true, true, func(net.Addr, net.Addr) Ownership { return Ownership{1, true, true} },
-		func(ctx context.Context, dns *DirectDNS, handle uint64, protocol, host string, port uint16) (net.Conn, error) {
-			a, b := net.Pipe()
-			go func() {
-				defer b.Close()
-				var data [10]byte
-				for {
-					if _, err := b.Read(data[:]); err != nil {
-						return
+	for _, mode := range []string{"idle", "early", "edge", "silent", "changed", "same", "other", "normal"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var peer net.Conn
+				var unknown, normal, dials int
+				var ordinary bool
+				r := NewAppRouter(true, true, func(net.Addr, net.Addr) Ownership {
+					if unknown > 0 {
+						unknown--
+						return Ownership{UID: -1}
 					}
-					sent <- struct{}{}
+					return Ownership{1, true, !ordinary}
+				}, func(context.Context, *DirectDNS, uint64, string, string, uint16) (net.Conn, error) {
+					a, b := net.Pipe()
+					peer = b
+					dials++
+					return a, nil
+				})
+				defer r.Close()
+				r.SetNetwork(1, "a", false)
+				r.health.dirty = make(chan struct{}, 1)
+				got := make(responder, 8)
+				dst := "192.0.2.1:443"
+				send := func() {
+					b := buf.As([]byte{1})
+					r.enqueue(appPacket{meta: request(dst), data: b, init: func(network.PacketConn) network.PacketWriter { return got }, normal: func() { normal++; b.Release() }})
+					synctest.Wait()
 				}
-			}()
-			return shortRead{a, renew}, nil
+				receive := func() {
+					t.Helper()
+					var data [1]byte
+					if _, e := peer.Read(data[:]); e != nil {
+						t.Fatal(e)
+					}
+					synctest.Wait()
+				}
+				reply := func() {
+					t.Helper()
+					if _, err := peer.Write([]byte{2}); err != nil {
+						t.Fatal(err)
+					}
+					synctest.Wait()
+					if len(got) != 1 {
+						t.Fatal("missing or duplicate reply")
+					}
+					<-got
+				}
+				event := func(name string) directEvent {
+					t.Helper()
+					for _, e := range r.health.events {
+						if e.Name == name {
+							return e
+						}
+					}
+					t.Fatalf("missing %s: %+v", name, r.health.events)
+					return directEvent{}
+				}
+				send()
+				receive()
+				reply()
+				switch mode {
+				case "early", "edge":
+					delay := 58 * time.Second
+					if mode == "edge" {
+						delay = 59990 * time.Millisecond
+					}
+					time.Sleep(delay)
+					send()
+					receive()
+					time.Sleep(30 * time.Millisecond)
+					reply()
+					if dials != 1 || len(r.flows) != 1 {
+						t.Fatal("lost socket")
+					}
+					return
+				case "changed":
+					time.Sleep(59990 * time.Millisecond)
+					send()
+					receive()
+					r.SetNetwork(1, "b", false)
+					synctest.Wait()
+					if len(r.flows) != 0 || len(r.recent) != 0 {
+						t.Fatal("state survived reset")
+					}
+					event("UDP state reset")
+					return
+				case "idle":
+					time.Sleep(time.Minute)
+					synctest.Wait()
+					if len(r.flows) != 0 || event("UDP idle expired").UDP.ReplyAge != 60000 {
+						t.Fatal("idle not reclaimed")
+					}
+					return
+				}
+				time.Sleep(59990 * time.Millisecond)
+				send()
+				receive()
+				if mode == "silent" {
+					for i := 0; i < 5; i++ {
+						time.Sleep(10 * time.Second)
+						send()
+						receive()
+					}
+					time.Sleep(10 * time.Second)
+				} else {
+					time.Sleep(time.Minute)
+				}
+				synctest.Wait()
+				expired := event("UDP reply timeout").UDP
+				if len(r.flows) != 0 || expired.Generation != 1 || expired.ID == 0 || expired.ReplyAge != 119990 {
+					t.Fatal("unbounded silence", expired)
+				}
+				if mode == "silent" {
+					if expired.SendAge != 10000 || expired.Sent != 7 || expired.Received != 1 {
+						t.Fatal(expired)
+					}
+				} else {
+					if mode == "other" {
+						dst = "192.0.2.2:443"
+					}
+					if mode == "normal" {
+						ordinary = true
+					} else {
+						unknown = 3
+					}
+					send()
+					time.Sleep(25 * time.Millisecond)
+					synctest.Wait()
+					if normal != 1 {
+						t.Fatal("unverified bypass")
+					}
+					if mode == "normal" {
+						if event("UDP normal handoff").UDP.ID != expired.ID {
+							t.Fatal("lost trace")
+						}
+						ordinary = false
+					} else {
+						o := event("UDP UID unknown").Owner
+						if o.HadFlow || o.Route != "normal" || (o.Trace.ID == expired.ID) != (mode == "same") {
+							t.Fatal("wrong attribution", o)
+						}
+					}
+					dst = "192.0.2.1:443"
+				}
+				send()
+				receive()
+				reply()
+				reopened := event("UDP direct reopened").UDP
+				forwarded := event("UDP reply forwarded").UDP
+				if forwarded.udpTrace != reopened.udpTrace || forwarded.Received != 1 {
+					t.Fatal("missing delivery", forwarded)
+				}
+				if dials != 2 || reopened.ID != expired.ID || reopened.Generation != 2 {
+					t.Fatal("redial", reopened)
+				}
+			})
 		})
-	defer r.Close()
-	r.SetNetwork(1, "a", false)
-	m := request("192.0.2.1:443")
-	send := func() {
-		r.enqueue(appPacket{meta: m, data: buf.As([]byte{42}), init: func(network.PacketConn) network.PacketWriter { return make(responder, 1) }})
-		select {
-		case <-sent:
-		case <-time.After(time.Second):
-			t.Fatal("send failed")
-		}
-	}
-	send()
-	send()
-	send()
-	if len(renew) != 1 {
-		t.Fatal("outgoing packets renewed read deadline")
-	}
-	until := time.Now().Add(time.Second)
-	for {
-		r.mu.Lock()
-		n := len(r.flows)
-		r.mu.Unlock()
-		if n == 0 {
-			break
-		}
-		if time.Now().After(until) {
-			t.Fatal("silent flow retained")
-		}
-		time.Sleep(time.Millisecond)
-	}
-	send()
-	if len(renew) != 2 {
-		t.Fatal("missing fresh socket")
-	}
-	r.SetNetwork(1, "b", false)
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if len(r.flows) != 0 {
-		t.Fatal("UDP survived address change")
 	}
 }
 
@@ -1150,5 +1244,141 @@ func TestAndroidTCPFirstAndSimultaneousSuccess(t *testing.T) {
 		b.Close()
 		c.Close()
 		e.Close()
+	}
+}
+
+func TestAndroidGapRecovery(t *testing.T) {
+	r := NewAppRouter(true, true, nil, nil)
+	r.StartDiagnostics(t.TempDir())
+	defer r.Close()
+	now := time.Now()
+	s := r.state.Load()
+	d := &s.dns
+	d.pending = make(map[queryKey]*directQuery)
+	d.changed = make(chan struct{})
+	var closed atomic.Int32
+	for i, ttl := range []time.Duration{-time.Second, time.Minute} {
+		r.flows[udpTuple{src: netip.AddrPortFrom(netip.IPv4Unspecified(), uint16(i))}] = &appFlow{
+			deadline: now.Add(ttl), cancel: func() { closed.Add(1) }}
+		timer := time.AfterFunc(time.Hour, func() {})
+		defer timer.Stop()
+		d.pending[queryKey{handle: uint64(i)}] = &directQuery{timer: timer, deadline: now.Add(ttl), done: make(chan struct{})}
+	}
+	old := d.pending[queryKey{}]
+	r.ServiceGap(2000, 0)
+	if len(r.flows) != 2 || len(d.pending) != 2 {
+		t.Fatal("normal interval triggered recovery")
+	}
+	r.ServiceGap(32312, 0)
+	if len(r.flows) != 1 || len(d.pending) != 1 || !errors.Is(old.err, errDNSTimeout) || closed.Load() != 1 || s != r.state.Load() {
+		t.Fatal("deadline isolation")
+	}
+	r.ServiceGap(2000, 80000)
+	if len(r.flows) != 1 || len(d.pending) != 1 {
+		t.Fatal("sleep invalidated healthy work")
+	}
+	r.health.mu.Lock()
+	defer r.health.mu.Unlock()
+	events := r.health.events
+	a, b := events[len(events)-2].Pause, events[len(events)-1].Pause
+	if a == nil || a.Flows != 1 || a.Pending != 1 || b == nil || b.Sleep != 80000 || b.Flows != 0 {
+		t.Fatal(events)
+	}
+}
+
+func TestAndroidExpiredDial(t *testing.T) {
+	a, b := net.Pipe()
+	defer b.Close()
+	c, err := timelyDial(context.Background(), a, nil)
+	if c != a || err != nil {
+		t.Fatal("valid connection rejected")
+	}
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	if c, err = timelyDial(ctx, a, nil); c != nil || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal("late success escaped")
+	}
+	if a.SetDeadline(time.Now()) == nil {
+		t.Fatal("late connection leaked")
+	}
+}
+
+func TestAndroidDNSOnlyHeartbeat(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := NewAppRouter(false, false, nil, nil)
+		r.health.dirty = make(chan struct{}, 1)
+		defer r.Close()
+		go r.MonitorCore()
+		synctest.Wait()
+		time.Sleep(3 * time.Second)
+		synctest.Wait()
+		if len(r.health.events) != 0 {
+			t.Fatal("idle period misclassified")
+		}
+		h := ListenerHandler{apps: r}
+		// Invalid wire data exercises the real relay failure path, without network access.
+		var w network.PacketWriter
+		h.relayDnsPacket(context.Background(), buf.As([]byte{1}), network.ReadWaitOptions{}, M.Socksaddr{}, nil, &w)
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		if len(r.health.events) != 1 || r.health.events[0].Name != "UDP DNS relay degraded" ||
+			r.health.events[0].Pause.Failed != 1 || r.health.events[0].Pause.Queries != 1 {
+			t.Fatal(r.health.events)
+		}
+		r.activity.failed.Add(1)
+		time.Sleep(3 * time.Second)
+		synctest.Wait()
+		if len(r.health.events) != 1 {
+			t.Fatal("unbounded degraded events")
+		}
+	})
+}
+
+func TestAndroidPackageCache(t *testing.T) {
+	var c PackageCache
+	start := time.Now()
+	calls := 0
+	answer := `{"packageName":"a","bypassProxy":true}`
+	fetch := func(int) string { calls++; return answer }
+	if c.Resolve(-1, fetch).BypassProxy || calls != 0 {
+		t.Fatal("unknown UID")
+	}
+	for _, offset := range []time.Duration{0, 999 * time.Millisecond} {
+		if !c.resolveAt(1, fetch, start.Add(offset)).BypassProxy || calls != 1 {
+			t.Fatal("positive UID lookup not reused")
+		}
+	}
+	answer = `{"packageName":"b","bypassProxy":false}`
+	if c.resolveAt(1, fetch, start.Add(time.Second)).BypassProxy || calls != 2 {
+		t.Fatal("sliding expiry")
+	}
+	answer = `{"packageName":"c","bypassProxy":true}`
+	if !c.Resolve(129, fetch).BypassProxy || calls != 3 {
+		t.Fatal("UID collision")
+	}
+	answer = `{"packageName":"b","bypassProxy":false}`
+	if c.Resolve(1, fetch).BypassProxy || calls != 4 {
+		t.Fatal("reused a different UID")
+	}
+	c.Reset()
+	answer = `{"packageName":"b","bypassProxy":true}`
+	if !c.Resolve(1, fetch).BypassProxy || calls != 5 {
+		t.Fatal("same UID, new policy")
+	}
+	c.Reset()
+	for _, bad := range []string{"", "{", `{"bypassProxy":true}`} {
+		answer = bad
+		if c.Resolve(1, fetch).BypassProxy {
+			t.Fatal("unknown package bypassed")
+		}
+	}
+	if calls != 8 {
+		t.Fatal("cached negative lookup")
+	}
+	answer = `{"packageName":"a","bypassProxy":true}`
+	c.resolveAt(1, fetch, start)
+	answer = `{"packageName":"b","bypassProxy":false}`
+	if c.resolveAt(1, fetch, start.Add(-time.Hour)).BypassProxy {
+		t.Fatal("reused a future decision")
 	}
 }

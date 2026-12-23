@@ -157,3 +157,33 @@ func TestNeighborRetry(t *testing.T) {
 		}
 	}
 }
+
+func TestNextNodeWake(t *testing.T) {
+	now := time.UnixMilli(1_000_000)
+	var none time.Time
+	at := func(ms int) time.Time { return now.Add(time.Duration(ms) * time.Millisecond) }
+	for _, tc := range []struct {
+		name                     string
+		sdk                      int64
+		live                     bool
+		retry, snapshot, recheck time.Time
+		waiting                  bool
+		want                     time.Duration
+	}{
+		{"idle", 500, true, none, at(5000), none, false, 500},
+		{"early SDK", 60, true, none, none, none, false, 60},
+		{"handover", 500, true, at(300), none, none, false, 300},
+		{"reopen after failure", 0, false, at(30000), at(-5), none, false, 30000},
+		{"port revalidation", 500, true, none, at(400), at(220), false, 220},
+		{"path persistence", 500, true, none, at(90), none, false, 90},
+		{"neighbor", 500, true, none, none, none, true, 100},
+		{"due", 500, true, at(-5), none, none, false, 0},
+		{"stale SDK", -1, true, none, none, none, false, 100},
+		{"clock change", 60000, true, none, none, none, false, 5000},
+	} {
+		got := nextNodeWake(now, now.UnixMilli()+tc.sdk, tc.live, tc.retry, tc.snapshot, tc.recheck, tc.waiting)
+		if got != tc.want*time.Millisecond {
+			t.Errorf("%s got %v, want %d ms", tc.name, got, tc.want)
+		}
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/mihomo/component/fakeip"
@@ -32,7 +33,20 @@ type dnsDetails struct {
 	Result   string `json:"result"`
 	Late     bool   `json:"late"`
 }
+type udpTrace struct {
+	ID         uint64 `json:"flowId,omitempty"`
+	Generation int    `json:"generation"`
+}
+type udpDetails struct {
+	udpTrace
+	SendAge  int64 `json:"sendAgeMs"`
+	ReplyAge int64 `json:"replyAgeMs"`
+	Sent     int   `json:"sent"`
+	Received int   `json:"received"`
+	Pending  int   `json:"pending"`
+}
 type ownerDetails struct {
+	Trace     udpTrace `json:"trace"`
 	recovered bool
 	Reason    string `json:"reason"`
 	Route     string `json:"route"`
@@ -42,6 +56,8 @@ type ownerDetails struct {
 	Tuples    int    `json:"tuples"`
 }
 type directEvent struct {
+	Pause   *pauseDetails     `json:"pause,omitempty"`
+	UDP     *udpDetails       `json:"udp,omitempty"`
 	Owner   *ownerDetails     `json:"owner,omitempty"`
 	DNS     *dnsDetails       `json:"dns,omitempty"`
 	Dial    *dialDetails      `json:"dial,omitempty"`
@@ -222,6 +238,36 @@ func sameDNS(a, b *dnsDetails) bool {
 	}
 	return a.Attempt == b.Attempt && a.Late == b.Late && a.Result == b.Result
 }
+func (h *directHealth) routeEvent(name string, trace udpTrace) {
+	h.udpEvent(name, &udpDetails{udpTrace: trace, SendAge: -1, ReplyAge: -1})
+}
+
+func (h *directHealth) flowEvent(name string, f *appFlow, now time.Time) {
+	age := func(t time.Time) int64 {
+		if t.IsZero() {
+			return -1
+		}
+		return now.Sub(t).Milliseconds()
+	}
+	h.udpEvent(name, &udpDetails{
+		udpTrace: f.trace, SendAge: age(f.lastSend), ReplyAge: age(f.lastReply),
+		Sent: f.sent, Received: f.received, Pending: len(f.pending),
+	})
+}
+func (h *directHealth) udpEvent(name string, detail *udpDetails) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.dirty == nil {
+		return
+	}
+	switch name {
+	case "UDP send expired", "UDP reply timeout", "UDP read failed", "UDP reply failed", "direct UDP write failed", "UDP flow queue full":
+		h.failed = true
+	}
+	h.add(name)
+	h.events[len(h.events)-1].UDP = detail
+}
+
 func (h *directHealth) ownerEvent(k udpTuple, info *ownerDetails) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -257,7 +303,7 @@ func sameOwner(a, b *ownerDetails) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
-	return a.Reason == b.Reason && a.Route == b.Route && a.HadFlow == b.HadFlow && a.Retries == b.Retries
+	return a.Trace == b.Trace && a.Reason == b.Reason && a.Route == b.Route && a.HadFlow == b.HadFlow && a.Retries == b.Retries
 }
 func (h *directHealth) appendEvent(name string, d *dialDetails, dns *dnsDetails, owner *ownerDetails) {
 	if h.dirty == nil {
@@ -265,7 +311,7 @@ func (h *directHealth) appendEvent(name string, d *dialDetails, dns *dnsDetails,
 	}
 	now := time.Now().UnixMilli()
 	n := len(h.events)
-	if name != "TCP candidate" && !h.fresh && n > 0 && h.events[n-1].Name == name && sameDial(h.events[n-1].Dial, d) && sameDNS(h.events[n-1].DNS, dns) && sameOwner(h.events[n-1].Owner, owner) && now-h.events[n-1].Time < 5000 && now >= h.events[n-1].Time {
+	if name != "TCP candidate" && n > 0 && h.events[n-1].UDP == nil && !h.fresh && h.events[n-1].Name == name && sameDial(h.events[n-1].Dial, d) && sameDNS(h.events[n-1].DNS, dns) && sameOwner(h.events[n-1].Owner, owner) && now-h.events[n-1].Time < 5000 && now >= h.events[n-1].Time {
 		h.events[n-1].Count++
 	} else {
 		if n == historyLimit {
@@ -329,4 +375,97 @@ func (h *directHealth) write(path string) {
 			}
 		}
 	}
+}
+
+// Counts belong to one VPN generation. No per-app or per-destination state.
+type vpnActivity struct {
+	inbound, queries, replies, slow, failed atomic.Int64
+}
+
+type pauseDetails struct {
+	Awake   int64 `json:"awakeMs"`
+	Sleep   int64 `json:"sleepMs"`
+	Inbound int64 `json:"tunArrivals"`
+	Queries int64 `json:"dnsStarted"`
+	Replies int64 `json:"dnsWritten"`
+	Slow    int64 `json:"dnsSlow"`
+	Failed  int64 `json:"dnsFailed"`
+	Flows   int   `json:"expiredFlows"`
+	Pending int   `json:"expiredQueries"`
+}
+
+// MonitorCore runs once for the VPN lifetime, including when local history is unavailable.
+func (r *AppRouter) MonitorCore() {
+	last := time.Now()
+	var lastSlow, lastFailed int64
+	var lastReport time.Time
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-r.ctx.Done():
+			return
+		case <-ticker.C:
+			now := time.Now() // ticker timestamps can predate a suspension
+			if now.Sub(last) >= 6*time.Second {
+				r.resume("core scheduling gap", now.Sub(last).Milliseconds(), 0, now)
+			}
+			// Capture DNS-only trouble even when both heartbeats are healthy.
+			slow, failed := r.activity.slow.Load(), r.activity.failed.Load()
+			if (slow != lastSlow || failed != lastFailed) && now.Sub(lastReport) >= 10*time.Second {
+				lastReport = now
+				r.health.snapshot("UDP DNS relay degraded", r.activity.snapshot())
+				lastSlow, lastFailed = slow, failed
+			}
+			last = now
+		}
+	}
+}
+
+// Android uptime excludes deep sleep. The service samples elapsedRealtime too.
+func (r *AppRouter) ServiceGap(awake, sleep int64) {
+	if awake < 0 || sleep < 0 || (awake < 6000 && sleep < 6000) {
+		return
+	}
+	r.resume("service scheduling gap", awake, sleep, time.Now())
+}
+
+func (r *AppRouter) resume(name string, awake, sleep int64, now time.Time) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.ctx.Err() != nil {
+		return
+	}
+	detail := r.activity.snapshot()
+	detail.Awake, detail.Sleep = awake, sleep
+	for k, f := range r.flows {
+		if r.expireLocked(k, f, now) {
+			detail.Flows++
+		}
+	}
+	d := &r.state.Load().dns
+	d.mu.Lock()
+	for key, q := range d.pending {
+		if !now.Before(q.deadline) {
+			d.finishLocked(key, q, nil, errDNSTimeout)
+			detail.Pending++
+		}
+	}
+	d.mu.Unlock()
+	r.health.snapshot(name, detail)
+}
+
+func (a *vpnActivity) snapshot() *pauseDetails {
+	return &pauseDetails{Inbound: a.inbound.Load(), Queries: a.queries.Load(), Replies: a.replies.Load(), Slow: a.slow.Load(), Failed: a.failed.Load()}
+}
+
+func (h *directHealth) snapshot(name string, detail *pauseDetails) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.dirty == nil {
+		return
+	}
+	h.fresh = true
+	h.add(name)
+	h.events[len(h.events)-1].Pause = detail
 }

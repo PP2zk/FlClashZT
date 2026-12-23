@@ -85,9 +85,11 @@ def route_tun(root):
     # Preserve gomobile's callback/exception contract and send the snapshot
     # through the same JSON channel as the upstream Android TUN options.
     edit(root, "core/lib.go", (
+        "type TunCallbacks interface {", "type TunCallbacks interface {\n\tRoutesChanged()",
+    ), (
         't "core/tun"\n', 't "core/tun"\n\t"core/ztbridge"\n',
     ), (
-        "listener  *sing_tun.Listener", "listener  *sing_tun.Listener\n\toverlay *ztbridge.Split\n\tapps *sing_tun.AppRouter\n\tgeneration int64",
+        "listener  *sing_tun.Listener", "listener  *sing_tun.Listener\n\toverlay *ztbridge.Split\n\tapps *sing_tun.AppRouter\n\tgeneration int64\n\tpackages sing_tun.PackageCache",
     ), (
         "\ttunListener := t.Start(fd, stack, address, dns, options)",
         """	var settings struct {
@@ -102,8 +104,9 @@ def route_tun(root):
 	th.generation = settings.Generation
 	protect := th.callbacks.Protect
 	th.apps = sing_tun.NewAppRouter(false, settings.PublicIPv6, th.resolveProxyBypass, t.PhysicalDialer(protect))
-	tunListener, overlay := t.StartCombined(fd, address, dns, options, protect, th.apps)
-	th.overlay = overlay""",
+	tunListener, overlay := t.StartCombined(fd, stack, address, dns, options, protect, th.apps)
+	th.overlay = overlay
+	if overlay != nil { overlay.WatchRoutes(th.callbacks.RoutesChanged) }""",
     ), (
         "\tth.callbacks = nil",
         """	if th.apps != nil {
@@ -117,10 +120,7 @@ def route_tun(root):
 	th.callbacks = nil""",
     ), (
         "func (th *TunHandler) handleResolveProcess(source, target net.Addr) (int, string) {",
-        """type connectionOwner struct {
-	PackageName string
-	BypassProxy bool
-}
+        """type connectionOwner = sing_tun.PackageDecision
 
 func (th *TunHandler) resolveProxyBypass(source, target net.Addr) sing_tun.Ownership {
     uid, owner := th.resolveOwner(source, target)
@@ -141,11 +141,7 @@ func (th *TunHandler) resolveOwner(source, target net.Addr) (int, connectionOwne
         """if uid < 0 {
 		return uid, connectionOwner{}
 	}
-	var owner connectionOwner
-	if err := json.Unmarshal([]byte(th.callbacks.ResolvePackage(uid)), &owner); err != nil {
-		return uid, connectionOwner{}
-	}
-	return uid, owner""",
+	return uid, th.packages.Resolve(uid, th.callbacks.ResolvePackage)""",
     ), (
         "func StopTun() {",
         """func UpdateZeroTierNetwork(generation, network int64, addresses string, losing, internetV6 bool) {
@@ -162,7 +158,13 @@ func UpdateAppAccess(enabled bool) {
 	defer recoverExport("updateAppAccess")
 	tunLock.Lock()
 	defer tunLock.Unlock()
-	if tunHandler != nil && tunHandler.apps != nil { tunHandler.apps.SetAccess(enabled) }
+	if tunHandler != nil && tunHandler.apps != nil {
+		// Serialize policy replacement with resolveOwner, including in-flight JNI.
+		tunHandler.mu.Lock()
+		defer tunHandler.mu.Unlock()
+		tunHandler.packages.Reset()
+		tunHandler.apps.SetAccess(enabled)
+	}
 }
 
 func ManagedZeroTierRoutes(generation int64) string {
@@ -190,6 +192,12 @@ func ReplaceZeroTierTun(generation int64, fd int32, routes string) bool {
 func StopTun() {""",
     ))
     edit(root, "core/mobile/mobile.go", (
+        "type TunHandler interface {", "type TunHandler interface {\n\tRoutesChanged() error",
+    ), (
+        "func (c tunCallbacks) ResolvePackage(uid int) string {",
+        "func (c tunCallbacks) RoutesChanged() { _ = c.handler.RoutesChanged() }\n\n"
+        "func (c tunCallbacks) ResolvePackage(uid int) string {",
+    ), (
         "uid, err := c.handler.ResolveUid(int32(protocol), source, target)\n\tif err != nil {\n\t\treturn -1",
         "uid, err := c.handler.ResolveUid(int32(protocol), source, target)\n\tif err != nil {\n\t\treturn -4",
     ), (
@@ -211,6 +219,13 @@ func ReplaceZeroTierTun(generation int64, fd int32, routes string) bool {
 func StopTun() {""",
     ))
     edit(root, f"{CORE_KOTLIN}/Core.kt", (
+        "        resolvePackage: (uid: Int) -> String,",
+        "        resolvePackage: (uid: Int) -> String,\n        notifyRoutes: () -> Unit,",
+    ), (
+        "                override fun resolvePackage(uid: Int): String = resolvePackage(uid)",
+        "                override fun resolvePackage(uid: Int): String = resolvePackage(uid)\n"
+        "                override fun routesChanged() = notifyRoutes()",
+    ), (
         "    fun stopTun() = Mobile.stopTun()",
         """    fun updateZeroTierNetwork(generation: Long, network: Long, addresses: String, losing: Boolean, internetV6: Boolean) =
         Mobile.updateZeroTierNetwork(generation, network, addresses, losing, internetV6)
@@ -330,6 +345,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.launch""",
     ), (
         "    private var tunRunning = false",
@@ -374,6 +391,7 @@ import kotlinx.coroutines.launch""",
         val zeroTier = ZeroTierNetworks.load(this)
         val policy = ProxyAccessControl(options.accessControlProps, packageName)
         val generation = tunGeneration.incrementAndGet()
+        val changes = Channel<Unit>(Channel.CONFLATED)
         val combinedSettings = JSONObject()
             .put("networks", JSONArray(zeroTier.json))
             .put("generation", generation)
@@ -387,38 +405,56 @@ import kotlinx.coroutines.launch""",
             managedRoutesGeneration = generation
             access = policy""",
     ), (
+        "                        resolvePackage = this::resolvePackage,",
+        "                        resolvePackage = this::resolvePackage,\n"
+        "                        notifyRoutes = { changes.trySend(Unit) },",
+    ), (
         "                        options = options.tunOptions,",
-        """                        options = combinedSettings.put("tunRoutes", JSONArray(routes.prefixes()))
+        """                        options = combinedSettings.put("tunIPv6", plan.address)
+                            .put("tunRoutes", JSONArray(routes.prefixes()))
                             .put("baseRoutes", JSONArray(routes.basePrefixes())).toString(),""",
     ), (
         '                ) { "Core rejected the tun file descriptor" }',
         '                ) { "Core rejected the tun file descriptor" }\n'
         "                NetworkObserver.attach(generation)\n"
-        "                if (zeroTier.hasNetworks || !options.ipv6) watchManagedRoutes(generation, options, routes)",
+        "                if (zeroTier.hasNetworks || !options.ipv6) watchManagedRoutes(generation, options, routes, changes)",
     ), (
         "    private fun Builder.addAddressAndRoutes(options: VpnOptions) {",
-        """    private fun watchManagedRoutes(generation: Long, options: VpnOptions, initial: TunRoutes) {
+        """    private fun watchManagedRoutes(
+        generation: Long, options: VpnOptions, initial: TunRoutes, changes: Channel<Unit>,
+    ) {
         managedRoutesJob?.cancel()
         managedRoutesJob = CoroutineScope(Dispatchers.Default).launch {
             var installed = initial
+            var lastRoutes: String? = null
+            var lastPhysicalV6 = false
+            // One queue per generation. Callbacks only signal, never enter
+            // tunLock or call back into Go. Reconcile missed signals as well.
+            changes.trySend(Unit)
             while (isActive) {
-                delay(1000)
+                withTimeoutOrNull(30_000L) { changes.receive() }
                 try {
                     synchronized(tunLock) {
                         if (managedRoutesGeneration != generation) return@launch
                         val json = Core.managedZeroTierRoutes(generation) ?: return@launch
+                        val physical = NetworkObserver.internetV6
+                        if (json == lastRoutes && physical == lastPhysicalV6) return@synchronized
                         val wanted = ZeroTierNetworks.managedRoutes(json)
-                        val plan = V6Plan.forLink(options.ipv6, NetworkObserver.internetV6, wanted)
-                        if (plan == installed.v6 && !installed.needsReplacement(wanted)) return@synchronized
-                        val (fd, updated) = buildTun(options, plan, wanted)
-                        val extra = JSONObject().put("routes", JSONArray(updated.prefixes()))
-                            .put("base", JSONArray(updated.basePrefixes())).toString()
-                        if (!Core.replaceZeroTierTun(generation, fd, extra)) return@launch
-                        installed = updated
+                        val plan = V6Plan.forLink(options.ipv6, physical, wanted)
+                        if (plan != installed.v6 || installed.needsReplacement(wanted)) {
+                            val (fd, updated) = buildTun(options, plan, wanted)
+                            val extra = JSONObject().put("routes", JSONArray(updated.prefixes()))
+                                .put("base", JSONArray(updated.basePrefixes())).toString()
+                            if (!Core.replaceZeroTierTun(generation, fd, extra)) return@launch
+                            installed = updated
+                        }
+                        lastRoutes = json
+                        lastPhysicalV6 = physical
                     }
                 } catch (error: Exception) {
                     GlobalState.log("Unable to update ZeroTier routes: $error")
                     delay(2000)
+                    changes.trySend(Unit)
                 }
             }
         }
@@ -617,9 +653,7 @@ def proxy_access_control(root):
     service = root / VPN_KOTLIN
     shutil.copyfile(HERE / "ProxyAccessControl.kt", service.with_name("ProxyAccessControl.kt"))
     edit_section(root, VPN_KOTLIN, "    private val uidPackageNameMap", "    private val VpnOptions.tunAddress",
-                 """    private val appPackages = android.util.LruCache<Int, Pair<Long, Array<out String>>>(128)
-
-    private fun resolveUid(protocol: Int, source: InetSocketAddress, target: InetSocketAddress): Int {
+                 """    private fun resolveUid(protocol: Int, source: InetSocketAddress, target: InetSocketAddress): Int {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return -1
         return try {
             val manager = connectivity ?: return -3
@@ -635,11 +669,8 @@ def proxy_access_control(root):
     }
 
     private fun resolvePackage(uid: Int): String {
-        val now = android.os.SystemClock.elapsedRealtime()
-        val packages = appPackages.get(uid)?.takeIf { now - it.first < 1000 }?.second
-            ?: packageManager.getPackagesForUid(uid).orEmpty().also {
-                if (it.isNotEmpty()) appPackages.put(uid, now to it)
-            }
+        // One bounded cache in the calling core, invalidated on every policy change.
+        val packages = packageManager.getPackagesForUid(uid).orEmpty()
         return JSONObject()
             .put("packageName", packages.firstOrNull().orEmpty())
             .put("bypassProxy", access?.bypassesProxy(packages) == true)
@@ -1044,6 +1075,220 @@ def add_lan_diagnostics(app, zerotier):
     ))
 
 
+def vpn_continuity(root):
+    edit(root, "core/lib.go", ("func UpdateZeroTierNetwork(", """func ReportServiceGap(generation, awake, sleep int64) {
+    defer recoverExport("reportServiceGap")
+    tunLock.Lock()
+    defer tunLock.Unlock()
+    if tunHandler != nil && tunHandler.generation == generation && tunHandler.apps != nil {
+        tunHandler.apps.ServiceGap(awake, sleep)
+    }
+}
+
+func UpdateZeroTierNetwork("""))
+    edit(root, "core/mobile/mobile.go", ("func UpdateZeroTierNetwork(", """func ReportServiceGap(generation, awake, sleep int64) {
+    core.ReportServiceGap(generation, awake, sleep)
+}
+
+func UpdateZeroTierNetwork("""))
+    edit(root, f"{CORE_KOTLIN}/Core.kt", ("    fun updateZeroTierNetwork(", """    fun reportServiceGap(generation: Long, awake: Long, sleep: Long) =
+        Mobile.reportServiceGap(generation, awake, sleep)
+
+    fun updateZeroTierNetwork("""))
+    edit(root, NETWORK_KOTLIN, (
+        "import android.os.Build", "import android.os.Build\nimport android.os.SystemClock",
+    ), (
+        "        this.generation = generation", """        this.generation = generation
+        handler.removeCallbacks(pulse)
+        lastUp = SystemClock.uptimeMillis()
+        lastElapsed = SystemClock.elapsedRealtime()
+        handler.postDelayed(pulse, 2000L)""",
+    ), (
+        "        if (this.generation == generation) this.generation = null", """        if (this.generation == generation) {
+            this.generation = null
+            handler.removeCallbacks(pulse)
+        }
+    }
+
+    private var lastUp = 0L
+    private var lastElapsed = 0L
+    private val pulse = Runnable { checkContinuity() }
+
+    @Synchronized
+    private fun checkContinuity() {
+        val token = generation ?: return
+        val up = SystemClock.uptimeMillis()
+        val elapsed = SystemClock.elapsedRealtime()
+        val awake = up - lastUp
+        val sleep = (elapsed - lastElapsed - awake).coerceAtLeast(0L)
+        lastUp = up
+        lastElapsed = elapsed
+        handler.removeCallbacks(pulse)
+        handler.postDelayed(pulse, 2000L)
+        if (awake < 6000L && sleep < 6000L) return
+        Core.reportServiceGap(token, awake, sleep)
+        // Callbacks own membership. Refresh only tracked links, on their handler.
+        runCatching {
+            val cm = connectivity ?: return
+            if (Build.VERSION.SDK_INT >= 26) {
+                for (network in networkInfos.keys) {
+                    val caps = cm.getNetworkCapabilities(network) ?: continue
+                    val props = cm.getLinkProperties(network) ?: continue
+                    callback.onCapabilitiesChanged(network, caps)
+                    callback.onLinkPropertiesChanged(network, props)
+                }
+            }
+            updateDns()
+        }.onFailure { GlobalState.log("VPN link recheck failed") }""",
+    ), (
+        "runCatching { requireNotNull(connectivity).registerNetworkCallback(request, callback) }",
+        """runCatching {
+            val cm = requireNotNull(connectivity)
+            if (Build.VERSION.SDK_INT >= 26) cm.registerNetworkCallback(request, callback, handler)
+            else cm.registerNetworkCallback(request, callback)
+        }""",
+    ))
+    dns = "core/Clash.Meta/listener/sing_tun/dns.go"
+    edit(root, dns, (
+        "func relayDnsPacket(ctx", "func (h *ListenerHandler) relayDnsPacket(ctx",
+    ), (
+        "go relayDnsPacket(ctx, buffer", "go h.relayDnsPacket(ctx, buffer",
+    ), (
+        "go relayDnsPacket(ctx, readBuff", "go h.relayDnsPacket(ctx, readBuff",
+    ), (
+        "ctx, cancel := context.WithTimeout(ctx, resolver.DefaultDnsRelayTimeout)",
+        """started := time.Now()
+    written := false
+    if h.apps != nil {
+        a := &h.apps.activity
+        a.queries.Add(1)
+        defer func() {
+            if time.Since(started) >= time.Second { a.slow.Add(1) }
+            if written { a.replies.Add(1) } else { a.failed.Add(1) }
+        }()
+    }
+    ctx, cancel := context.WithTimeout(ctx, resolver.DefaultDnsRelayTimeout)""",
+    ), (
+        "err = conn.WritePacket(writeBuff, dest) // WritePacket will release writeBuff",
+        """// Preserve normal resolver timeout responses. Only discard work that
+    // crossed both the relay deadline and the scheduling-gap threshold.
+    if deadline, ok := ctx.Deadline(); ok && time.Since(started) >= 6*time.Second && !time.Now().Before(deadline) {
+        writeBuff.Release()
+        return
+    }
+    err = conn.WritePacket(writeBuff, dest)
+    written = err == nil""",
+    ))
+    for method in ("NewConnection", "NewPacket", "NewPacketConnection"):
+        anchor = f"func (h *ListenerHandler) {method}("
+        header, = [line for line in (root / dns).read_text(encoding="utf-8").splitlines() if line.startswith(anchor)]
+        edit(root, dns, (header, header + "\n\tif h.apps != nil { h.apps.activity.inbound.Add(1) }"))
+    add_vpn_battery_settings(root)
+
+
+def add_vpn_battery_settings(root):
+    # The upstream on-demand plugin can report vendor policy instead of Doze.
+    # Query the Android exemption separately and leave that workflow intact.
+    edit(root, "android/app/src/main/kotlin/com/follow/clash/plugins/BatteryPlugin.kt", (
+        "        when (call.method) {", """        when (call.method) {
+            "vpnBatteryExempt" -> result.success(
+                context.getSystemService(PowerManager::class.java)
+                    ?.isIgnoringBatteryOptimizations(context.packageName)
+            )
+            "vpnBatterySettings" -> {
+                val activity = activityBinding?.activity
+                result.success(activity != null && optimizationPages().any { launch(activity, it) })
+            }""",
+    ))
+    edit(root, "lib/plugins/battery.dart", (
+        "  /// Completes once the user leaves the settings page; the answer itself", """  Future<bool?> vpnExempt() => _methodChannel.invokeMethod<bool>('vpnBatteryExempt');
+
+  Future<bool?> openVpnSettings() => _methodChannel.invokeMethod<bool>('vpnBatterySettings');
+
+  /// Completes once the user leaves the settings page; the answer itself""",
+    ))
+    edit(root, "lib/views/config/network.dart", (
+        "import 'dart:io';", "import 'dart:io';\nimport 'package:fl_clash/plugins/battery.dart';\nimport 'package:fl_clash/ui/icons/icons.dart';",
+    ), (
+        "            DNSHijackingItem(),", "            DNSHijackingItem(),\n            VpnBatteryItem(),",
+    ), (
+        "class VpnSections extends ConsumerWidget {", """class VpnBatteryItem extends StatefulWidget {
+  const VpnBatteryItem({super.key});
+
+  @override
+  State<VpnBatteryItem> createState() => _VpnBatteryItemState();
+}
+
+class _VpnBatteryItemState extends State<VpnBatteryItem> {
+  late final AppLifecycleListener _listener;
+  bool? exempt;
+  bool failed = false;
+  bool opening = false;
+  int revision = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _listener = AppLifecycleListener(onResume: refresh);
+    refresh();
+  }
+
+  @override
+  void dispose() {
+    _listener.dispose();
+    super.dispose();
+  }
+
+  Future<void> refresh() async {
+    final request = ++revision;
+    bool? value;
+    try {
+      value = await BatteryOptimization.instance.vpnExempt();
+    } catch (_) {
+      value = null;
+    }
+    if (mounted && request == revision) setState(() {
+      exempt = value;
+      failed = value == null;
+    });
+  }
+
+  Future<void> open() async {
+    if (opening || exempt == true) return;
+    opening = true;
+    try {
+      final ok = await BatteryOptimization.instance.openVpnSettings();
+      if (mounted && ok != true) setState(() => failed = true);
+    } catch (_) {
+      if (mounted) setState(() => failed = true);
+    } finally {
+      opening = false;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final zh = Localizations.localeOf(context).languageCode == 'zh';
+    final hint = failed
+        ? (zh ? '请在系统应用设置中检查电池和后台限制' : 'Check battery and background limits in app settings')
+        : exempt == true
+        ? (zh ? '已豁免。若仍断网，请检查后台运行限制' : 'Exempt. Check background limits if VPN stalls.')
+        : exempt == false
+        ? (zh ? '未豁免。允许后台运行有助于保持 VPN 连接' : 'Not exempt. Allow background use.')
+        : (zh ? '正在检查…' : 'Checking…');
+    return ListItem(
+      title: Text(context.appLocalizations.ignoreBatteryOptimization),
+      subtitle: Text(hint),
+      trailing: exempt == true ? null : const GlyphIcon(AppGlyphs.chevronForward),
+      onTap: exempt == true ? null : open,
+    );
+  }
+}
+
+class VpnSections extends ConsumerWidget {""",
+    ))
+
+
 def apply_patches(app, zt, *, networks, lan_diagnostics, application_id):
     """Apply the same ordered transformations in builds and compatibility probes."""
     serialize_zerotier_frames(zt)
@@ -1056,6 +1301,7 @@ def apply_patches(app, zt, *, networks, lan_diagnostics, application_id):
     route_tun(app)
     install_fakeip_leases(app)
     proxy_access_control(app)
+    vpn_continuity(app)
     if lan_diagnostics:
         add_lan_diagnostics(app, zt)
     apply_quick_launch(app)

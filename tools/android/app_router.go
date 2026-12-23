@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"math/rand/v2"
 	"net"
 	"net/netip"
 	"os"
@@ -31,11 +32,13 @@ type AppRouter struct {
 	mu       sync.Mutex
 	state    atomic.Pointer[appState]
 	flows    map[udpTuple]*appFlow
+	recent   map[udpTuple]udpHistory
 	lanes    map[udpTuple]*ownerLane
 	queued   int
 	lookups  chan struct{}
 	failures atomic.Uint64
 	health   directHealth
+	activity vpnActivity
 	losing   bool
 }
 
@@ -52,12 +55,17 @@ type appState struct {
 
 type udpTuple struct{ src, dst netip.AddrPort }
 type appFlow struct {
-	uid         int
-	target      string
-	cancel      context.CancelFunc
-	pending     chan []byte
-	writer      network.PacketWriter
-	outstanding atomic.Bool
+	uid     int
+	target  string
+	cancel  context.CancelFunc
+	pending chan []byte
+	writer  network.PacketWriter
+	// The router mutex serializes admission, response windows and retirement.
+	trace                         udpTrace
+	deadline, lastSend, lastReply time.Time
+	window                        udpWindowState
+	reportReply                   bool
+	sent, received                int
 }
 type appPacket struct {
 	meta   M.Metadata
@@ -92,7 +100,9 @@ func (r *AppRouter) resetLocked(s *appState) {
 	if old := r.state.Swap(s); old != nil {
 		old.cancel()
 	}
+	r.recent = nil
 	for k, flow := range r.flows {
+		r.health.flowEvent("UDP state reset", flow, time.Now())
 		delete(r.flows, k)
 		flow.cancel()
 	}
@@ -145,8 +155,8 @@ func (r *AppRouter) Close() {
 		return
 	}
 	r.cancel()
-	r.health.close()
 	r.resetLocked(&appState{})
+	r.health.close()
 }
 
 var (
@@ -185,6 +195,20 @@ type Ownership struct {
 	HasPackage, Direct bool
 }
 
+// A native return can race delayed timer delivery after a scheduling gap.
+func timelyDial(ctx context.Context, conn net.Conn, err error) (net.Conn, error) {
+	if err != nil {
+		return conn, err
+	}
+	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+		if conn != nil {
+			conn.Close()
+		}
+		return nil, context.DeadlineExceeded
+	}
+	return conn, nil
+}
+
 func (r *AppRouter) tcp(conn net.Conn, m M.Metadata) (bool, error) {
 	s := r.state.Load()
 	deadline := time.Now().Add(10 * time.Second)
@@ -201,6 +225,9 @@ func (r *AppRouter) tcp(conn net.Conn, m M.Metadata) (bool, error) {
 			}
 			break
 		}
+		if !time.Now().Before(deadline) {
+			return true, context.DeadlineExceeded
+		}
 		initialUID = uid
 		host, err := physicalTarget(m.Destination.Addr.Unmap())
 		if err != nil {
@@ -214,6 +241,7 @@ func (r *AppRouter) tcp(conn net.Conn, m M.Metadata) (bool, error) {
 		ctx, cancel := context.WithDeadline(s.ctx, deadline)
 		started := time.Now()
 		out, err := r.dial(ctx, &s.dns, s.handle, "tcp", host, m.Destination.Port)
+		out, err = timelyDial(ctx, out, err)
 		cancel()
 		if next := r.state.Load(); next != s || r.ctx.Err() != nil {
 			if out != nil {
@@ -256,87 +284,211 @@ func (r *AppRouter) tcp(conn net.Conn, m M.Metadata) (bool, error) {
 	return false, nil
 }
 
+const udpWindow = time.Minute
+
+type udpWindowState uint8
+
+const (
+	udpIdle     udpWindowState = iota
+	udpReserved                // accepted for writing, protects against an older idle deadline
+	udpAwaiting                // only a reply may start the next window
+)
+
+// Diagnostic state only. Never consult this for ownership, routing or dialing.
+type udpHistory struct {
+	trace  udpTrace
+	until  time.Time
+	normal bool
+}
+
+func (r *AppRouter) remember(k udpTuple, trace udpTrace, normal bool, now time.Time) {
+	if r.recent == nil {
+		r.recent = make(map[udpTuple]udpHistory)
+	}
+	if _, ok := r.recent[k]; !ok && len(r.recent) >= historyLimit {
+		var oldest udpTuple
+		var stamp time.Time
+		for key, v := range r.recent {
+			if stamp.IsZero() || v.until.Before(stamp) {
+				oldest, stamp = key, v.until
+			}
+		}
+		delete(r.recent, oldest)
+	}
+	r.recent[k] = udpHistory{trace, now.Add(udpWindow), normal}
+}
+
+func (r *AppRouter) history(k udpTuple, now time.Time) udpHistory {
+	h := r.recent[k]
+	if !h.until.After(now) {
+		return udpHistory{}
+	}
+	return h
+}
+
+func newTrace() udpTrace { return udpTrace{ID: rand.Uint64N(1<<52) + 1} }
+
+func (r *AppRouter) retireLocked(k udpTuple, f *appFlow, reason string, now time.Time) {
+	if r.flows[k] != f {
+		return
+	}
+	delete(r.flows, k)
+	r.remember(k, f.trace, false, now)
+	r.health.flowEvent(reason, f, now)
+	f.cancel()
+}
+
+// A deadline returned by Read may already be obsolete. Admission and the
+// reader must reach the same decision before either can touch the flow.
+func (r *AppRouter) expireLocked(k udpTuple, f *appFlow, now time.Time) bool {
+	if f.deadline.IsZero() || now.Before(f.deadline) {
+		return false
+	}
+	name := "UDP idle expired"
+	if f.window == udpReserved {
+		name = "UDP send expired"
+	} else if f.window == udpAwaiting {
+		name = "UDP reply timeout"
+	}
+	r.retireLocked(k, f, name, now)
+	return true
+}
+
 func (r *AppRouter) dispatch(s *appState, k udpTuple, p appPacket, uid int, direct bool, info *ownerDetails) {
 	r.mu.Lock()
-	// A policy/link reset can run while Android is resolving this tuple.
-	// Check under the same lock that owns the flow map.
 	if s != r.state.Load() || r.ctx.Err() != nil {
 		r.mu.Unlock()
 		p.data.Release()
 		return
 	}
-	flow := r.flows[k]
+	now := time.Now()
+	f := r.flows[k]
+	if f != nil && r.expireLocked(k, f, now) {
+		f = nil
+	}
+	if f != nil && info != nil && info.Retries > 0 && uid >= 0 && f.uid != uid {
+		info.Reason = "changed"
+		uid, direct = -1, false
+	}
+	bypass := direct && uid >= 0
+	blocked := !bypass && r.blocked(k.dst.Addr())
+	h := r.history(k, now)
+	trace := h.trace
+	if f != nil {
+		trace = f.trace
+	}
 	if info != nil {
-		info.HadFlow = flow != nil
-		if info.Retries > 0 && flow != nil && uid >= 0 && flow.uid != uid {
-			info.Reason = "changed"
-			uid, direct = -1, false
+		if trace.ID == 0 {
+			trace = newTrace()
 		}
+		info.HadFlow = f != nil
+		info.Trace = trace
 		switch {
-		case direct && uid >= 0:
+		case bypass:
 			info.Route = "direct"
-		case r.blocked(k.dst.Addr()):
+		case blocked:
 			info.Route = "blocked"
 		default:
 			info.Route = "normal"
 		}
 		r.health.ownerEvent(k, info)
 	}
-	if flow != nil && (!direct || flow.uid != uid) {
+	if f != nil && (!bypass || f.uid != uid) {
+		name := "UDP owner or policy changed"
 		if uid < 0 {
-			r.health.event("UDP unverified flow cancelled")
-		} else {
-			r.health.event("UDP owner or policy changed")
+			name = "UDP unverified flow cancelled"
 		}
-		delete(r.flows, k)
-		flow.cancel()
-		flow = nil
+		r.retireLocked(k, f, name, now)
+		f = nil
 	}
-	r.mu.Unlock()
-	if !direct || uid < 0 {
-		if r.blocked(k.dst.Addr()) {
-			p.data.Release()
-			return
+	if !bypass {
+		if trace.ID != 0 && !blocked {
+			if info == nil && !h.normal {
+				r.health.routeEvent("UDP normal handoff", trace)
+			}
+			if !h.normal {
+				r.remember(k, trace, true, now)
+			}
 		}
-		p.normal()
+		r.mu.Unlock()
+		if blocked {
+			p.data.Release()
+		} else {
+			p.normal()
+		}
 		return
 	}
+	r.mu.Unlock()
 	defer p.data.Release()
 	host, err := physicalTarget(k.dst.Addr().Unmap())
 	if err != nil {
 		r.health.mapping("UDP", err, uid, k.dst.Addr().Unmap())
 		return
 	}
-	if flow != nil && flow.target != host {
-		r.remove(k, flow)
-		flow = nil
+	data := bytes.Clone(p.data.Bytes())
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.state.Load() != s || r.ctx.Err() != nil {
+		return
 	}
-	if flow == nil {
-		r.mu.Lock()
-		if r.state.Load() != s || len(r.flows) >= 1024 || r.ctx.Err() != nil {
-			r.mu.Unlock()
+	now = time.Now()
+	// Re-read after target resolution. Never enqueue through a detached pointer.
+	f = r.flows[k]
+	if f != nil && r.expireLocked(k, f, now) {
+		f = nil
+	}
+	if f != nil && f.target != host {
+		r.retireLocked(k, f, "UDP target changed", now)
+		f = nil
+	}
+	if f == nil {
+		if len(r.flows) >= 1024 {
 			r.report("UDP session changed or full")
 			return
 		}
+		previous := r.history(k, now).trace
+		if previous.ID != 0 {
+			trace = previous
+		}
+		if trace.ID == 0 {
+			trace = newTrace()
+		}
+		trace.Generation++
+		delete(r.recent, k)
 		ctx, cancel := context.WithCancel(s.ctx)
-		flow = &appFlow{uid: uid, target: host, cancel: cancel, pending: make(chan []byte, 32), writer: p.init(nil)}
-		r.flows[k] = flow
-		r.mu.Unlock()
-		go r.runUDP(ctx, k, flow, s)
+		f = &appFlow{
+			trace: trace, uid: uid, target: host, cancel: cancel,
+			pending: make(chan []byte, 32), writer: p.init(nil),
+			reportReply: previous.ID != 0 || info != nil,
+		}
+		r.flows[k] = f
+		if previous.ID != 0 {
+			r.health.routeEvent("UDP direct reopened", trace)
+		} else if info != nil {
+			r.health.routeEvent("UDP direct admitted", trace)
+		}
+		go r.runUDP(ctx, k, f, s)
 	}
 	select {
-	case flow.pending <- bytes.Clone(p.data.Bytes()):
+	case f.pending <- data:
+		// Reserve the first wait before releasing the lock, even if the writer
+		// has not run yet. A burst cannot keep a silent socket alive forever.
+		if f.window == udpIdle {
+			f.window = udpReserved
+			f.deadline = now.Add(udpWindow)
+		}
 	default:
-		r.report("UDP flow queue full")
+		r.health.flowEvent("UDP flow queue full", f, now)
 	}
 }
 
 // One slow physical lookup must not block unrelated sockets on the same worker.
 func (r *AppRouter) runUDP(ctx context.Context, k udpTuple, flow *appFlow, s *appState) {
-	defer r.remove(k, flow)
+	defer r.remove(k, flow, "UDP socket closed")
 	lookup, cancel := context.WithTimeout(ctx, 5*time.Second)
 	started := time.Now()
 	conn, err := r.dial(lookup, &s.dns, s.handle, "udp", flow.target, k.dst.Port())
+	conn, err = timelyDial(lookup, conn, err)
 	cancel()
 	if err != nil {
 		if ctx.Err() == nil {
@@ -345,7 +497,6 @@ func (r *AppRouter) runUDP(ctx context.Context, k udpTuple, flow *appFlow, s *ap
 		return
 	}
 	defer conn.Close()
-	conn.SetReadDeadline(time.Now().Add(time.Minute))
 	go r.read(ctx, k, flow, conn)
 	for {
 		select {
@@ -355,53 +506,94 @@ func (r *AppRouter) runUDP(ctx context.Context, k udpTuple, flow *appFlow, s *ap
 			if ctx.Err() != nil {
 				return
 			}
-			// Only a received datagram renews the read deadline.
-			conn.SetWriteDeadline(time.Now().Add(time.Second))
-			flow.outstanding.Store(true)
-			if _, err := conn.Write(data); err != nil {
-				r.report("direct UDP write failed")
+			if err := conn.SetWriteDeadline(time.Now().Add(time.Second)); err != nil {
+				r.remove(k, flow, "direct UDP write failed")
 				return
 			}
+			r.mu.Lock()
+			now := time.Now()
+			if r.flows[k] != flow || r.expireLocked(k, flow, now) {
+				r.mu.Unlock()
+				return
+			}
+			// Only the first write since a reply gets a new response budget.
+			if flow.window != udpAwaiting {
+				flow.deadline = now.Add(udpWindow)
+			}
+			flow.window = udpAwaiting
+			flow.lastSend = now
+			r.mu.Unlock()
+			if n, err := conn.Write(data); err != nil || n != len(data) {
+				r.remove(k, flow, "direct UDP write failed")
+				return
+			}
+			r.mu.Lock()
+			flow.sent++
+			r.mu.Unlock()
 		}
 	}
 }
 
-func (r *AppRouter) remove(k udpTuple, flow *appFlow) {
+func (r *AppRouter) remove(k udpTuple, flow *appFlow, reason string) {
 	r.mu.Lock()
-	if r.flows[k] == flow {
-		delete(r.flows, k)
-	}
-	r.mu.Unlock()
-	flow.cancel()
+	defer r.mu.Unlock()
+	r.retireLocked(k, flow, reason, time.Now())
 }
 
 func (r *AppRouter) read(ctx context.Context, k udpTuple, flow *appFlow, conn net.Conn) {
-	defer r.remove(k, flow)
 	for {
+		r.mu.Lock()
+		if r.flows[k] != flow || ctx.Err() != nil {
+			r.mu.Unlock()
+			return
+		}
+		deadline := flow.deadline
+		r.mu.Unlock()
+		if err := conn.SetReadDeadline(deadline); err != nil {
+			r.remove(k, flow, "UDP read failed")
+			return
+		}
 		b := buf.NewSize(65535)
 		n, err := conn.Read(b.FreeBytes())
-		if err != nil {
-			if ctx.Err() == nil && errors.Is(err, os.ErrDeadlineExceeded) && flow.outstanding.Load() {
-				r.health.failure("UDP reply timeout")
-			}
-			b.Release()
-			return
-		}
 		r.mu.Lock()
-		active := r.flows[k] == flow
-		r.mu.Unlock()
-		if !active {
+		if r.flows[k] != flow || ctx.Err() != nil {
+			r.mu.Unlock()
 			b.Release()
 			return
 		}
-		conn.SetReadDeadline(time.Now().Add(time.Minute))
-		flow.outstanding.Store(false)
-		r.health.directSuccess("UDP", flow.uid)
-		b.Truncate(n)
-		// Restore the app-visible source, including the original fake IP.
-		if err = flow.writer.WritePacket(b, M.SocksaddrFromNetIP(k.dst)); err != nil {
-			r.report("UDP reply failed")
+		now := time.Now()
+		if err != nil {
+			if errors.Is(err, os.ErrDeadlineExceeded) {
+				expired := r.expireLocked(k, flow, now)
+				r.mu.Unlock()
+				b.Release()
+				if expired {
+					return
+				}
+				continue
+			}
+			r.retireLocked(k, flow, "UDP read failed", now)
+			r.mu.Unlock()
+			b.Release()
 			return
 		}
+		flow.deadline = now.Add(udpWindow)
+		flow.lastReply = now
+		flow.window = udpIdle
+		flow.received++
+		report := flow.reportReply
+		flow.reportReply = false
+		r.mu.Unlock()
+		b.Truncate(n)
+		if err = flow.writer.WritePacket(b, M.SocksaddrFromNetIP(k.dst)); err != nil {
+			r.remove(k, flow, "UDP reply failed")
+			return
+		}
+		if report {
+			r.mu.Lock()
+			r.health.flowEvent("UDP reply forwarded", flow, time.Now())
+			r.mu.Unlock()
+		}
+		r.health.directSuccess("UDP", flow.uid)
 	}
 }

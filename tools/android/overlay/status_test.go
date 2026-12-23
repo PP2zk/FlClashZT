@@ -174,3 +174,42 @@ func TestStatusFeed(t *testing.T) {
 		t.Fatal("snapshot survived stop")
 	}
 }
+
+func TestStatusFeedIdleResume(t *testing.T) {
+	home := t.TempDir()
+	dir := filepath.Join(home, "embedded-zerotier")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	f := startStatusFeed(home)
+	defer f.close()
+	quiet := func() {
+		select {
+		case <-f.request:
+			f.reply <- runtimeStatus{}
+			t.Fatal("sampled without a live lease")
+		case <-time.After(1200 * time.Millisecond):
+		}
+	}
+	path := filepath.Join(dir, "status.request")
+	quiet()
+	for i := 0; i < 2; i++ {
+		if err := os.WriteFile(path, []byte("1"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-f.request:
+			f.reply <- runtimeStatus{}
+		case <-time.After(3 * time.Second):
+			t.Fatal("missed a new lease")
+		}
+		past := time.Now().Add(-time.Minute)
+		if err := os.Chtimes(path, past, past); err != nil {
+			t.Fatal(err)
+		}
+		quiet()
+		if _, err := os.Stat(filepath.Join(dir, "status.json")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("stale snapshot")
+		}
+	}
+}

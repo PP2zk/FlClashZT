@@ -132,7 +132,23 @@ class ZeroTierStatus {
         live?._report(build) ?? <String, dynamic>{'schema': 1, 'build': build};
     final now = DateTime.now().millisecondsSinceEpoch;
     final events = <Map<String, dynamic>>[];
+    Map<String, int>? trace(dynamic value) {
+      if (value is! Map) return null;
+      final id = value['flowId'];
+      final generation = value['generation'];
+      if (id is! int ||
+          id < 1 ||
+          id > (1 << 52) ||
+          generation is! int ||
+          generation < 0)
+        return null;
+      return {'flowId': id, 'generation': generation};
+    }
+
     final allowed = {
+      'UDP DNS relay degraded',
+      'core scheduling gap',
+      'service scheduling gap',
       'network selected',
       'network grace',
       'grace ended',
@@ -168,6 +184,16 @@ class ZeroTierStatus {
       'direct TCP dial failed',
       'direct UDP dial failed',
       'UDP reply timeout',
+      'UDP idle expired',
+      'UDP direct reopened',
+      'UDP direct admitted',
+      'UDP reply forwarded',
+      'UDP send expired',
+      'UDP normal handoff',
+      'UDP target changed',
+      'UDP socket closed',
+      'UDP state reset',
+      'UDP read failed',
       'direct UDP write failed',
       'UDP classification queue full',
       'UDP flow queue full',
@@ -200,11 +226,44 @@ class ZeroTierStatus {
               continue;
             final pool = row['pool'];
             final owner = row['owner'];
+            final udp = row['udp'];
+            final udpTrace = trace(udp);
             final dial = row['dial'];
             final dns = row['dns'];
             final owners = row['owners'];
             final targets = row['targets'];
+            final pause = row['pause'];
             events.add({
+              if (pause is Map &&
+                  (row['event'] == 'core scheduling gap' ||
+                      row['event'] == 'service scheduling gap' ||
+                      row['event'] == 'UDP DNS relay degraded'))
+                'pause': {
+                  for (final key in const [
+                    'awakeMs',
+                    'sleepMs',
+                    'tunArrivals',
+                    'dnsStarted',
+                    'dnsWritten',
+                    'dnsSlow',
+                    'dnsFailed',
+                    'expiredFlows',
+                    'expiredQueries',
+                  ])
+                    if (pause[key] is int && pause[key] >= 0) key: pause[key],
+                },
+              if (udp is Map && udpTrace != null)
+                'udp': {
+                  ...udpTrace,
+                  for (final key in [
+                    'sendAgeMs',
+                    'replyAgeMs',
+                    'sent',
+                    'received',
+                    'pending',
+                  ])
+                    if (udp[key] is int && udp[key] >= 0) key: udp[key],
+                },
               if (row['event'] == 'physical DNS attempt' &&
                   dns is Map &&
                   const [1, 2].contains(dns['attempt']) &&
@@ -238,6 +297,7 @@ class ZeroTierStatus {
                   ].contains(owner['route']) &&
                   owner['hadFlow'] is bool)
                 'owner': {
+                  if (trace(owner['trace']) case final id?) 'trace': id,
                   for (final key in ['reason', 'route', 'hadFlow'])
                     key: owner[key],
                   for (final key in ['queueMs', 'retries', 'tuples'])

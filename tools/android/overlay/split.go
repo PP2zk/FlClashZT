@@ -17,17 +17,20 @@ import (
 )
 
 type Split struct {
-	tun      atomic.Pointer[tunEndpoint]
-	routing  atomic.Pointer[routingTable]
-	proxy    *os.File
-	stop     chan struct{}
-	once     sync.Once
-	workers  sync.WaitGroup
-	drops    atomic.Uint64
-	underlay atomic.Pointer[underlay]
+	tun           atomic.Pointer[tunEndpoint]
+	routing       atomic.Pointer[routingTable]
+	proxy         *os.File
+	stop          chan struct{}
+	once          sync.Once
+	workers       sync.WaitGroup
+	drops         atomic.Uint64
+	underlay      atomic.Pointer[underlay]
+	changed       chan struct{}
+	routesChanged atomic.Pointer[func()]
 }
 
 type tunEndpoint struct {
+	writeMu  sync.Mutex // serialize write deadlines per descriptor
 	base     []netip.Prefix
 	file     *os.File
 	routes   []netip.Prefix
@@ -69,19 +72,18 @@ func Attach(fd int, ipv4, ipv6 netip.Addr, home string, protect func(int) bool, 
 		}
 		return nil, 0, err
 	}
-	s := &Split{proxy: os.NewFile(uintptr(pair[0]), "mihomo-packets"), stop: make(chan struct{})}
+	s := &Split{changed: make(chan struct{}, 1), proxy: os.NewFile(uintptr(pair[0]), "mihomo-packets"), stop: make(chan struct{})}
 	table := newRoutingTable(networks)
 	s.routing.Store(table)
 	s.tun.Store(&tunEndpoint{file: tun, base: baseRoutes, routes: tunRoutes, replaced: make(chan struct{})})
 	toZT := make(chan []byte, 128)
 	overlayReplies := make(chan []byte, 128)
-	publicReplies := make(chan []byte, 128)
-	s.workers.Add(3)
+	s.workers.Add(2)
 	go s.route(toZT)
-	go s.readProxy(publicReplies)
-	go s.writeTun(overlayReplies, publicReplies)
+	go s.readProxy()
 	if n != nil {
-		s.workers.Add(1)
+		s.workers.Add(2)
+		go s.writeOverlay(overlayReplies)
 		go s.runNode(n, paths, home, protect, tunAddresses{ipv4, ipv6}, networks, toZT, overlayReplies)
 	}
 	return s, pair[1], nil
@@ -96,6 +98,19 @@ func (s *Split) Close() {
 		_ = s.proxy.Close()
 		s.workers.Wait()
 	})
+}
+
+// WatchRoutes installs a nonblocking signal for the Android TUN owner.
+// It reads the current snapshot separately, including once on registration.
+func (s *Split) WatchRoutes(notify func()) {
+	s.routesChanged.Store(&notify)
+	notify()
+}
+
+func (s *Split) notifyRoutes() {
+	if fn := s.routesChanged.Load(); fn != nil {
+		(*fn)()
+	}
 }
 
 // ManagedRoutes returns the controller-managed prefixes for the next TUN.
@@ -139,6 +154,11 @@ func (s *Split) SetUnderlay(handle uint64, addresses string) {
 		}
 	}
 	s.underlay.Store(network)
+	s.notifyRoutes()
+	select {
+	case s.changed <- struct{}{}:
+	default: // the reader takes the latest complete snapshot
+	}
 }
 
 func (s *Split) dropped(reason string) {
@@ -175,8 +195,13 @@ func (s *Split) route(toZT chan<- []byte) {
 			}
 		}
 		raw := buf[:length]
+		networks := s.routing.Load().networks
+		if len(networks) == 0 && len(tun.routes) == 0 {
+			s.forwardProxy(raw)
+			continue
+		}
 		packet, _, dst := ipAddresses(raw)
-		if network, claimed := lookupNetwork(s.routing.Load().networks, dst); claimed {
+		if network, claimed := lookupNetwork(networks, dst); claimed {
 			if network != 0 {
 				s.offer(toZT, slices.Clone(packet))
 			}
@@ -191,14 +216,18 @@ func (s *Split) route(toZT chan<- []byte) {
 				continue
 			}
 		}
-		_ = s.proxy.SetWriteDeadline(time.Now().Add(100 * time.Millisecond))
-		if n, err := s.proxy.Write(raw); err != nil || n != len(raw) {
-			s.dropped("proxy write failed")
-		}
+		s.forwardProxy(raw)
 	}
 }
 
-func (s *Split) readProxy(toTun chan<- []byte) {
+func (s *Split) forwardProxy(raw []byte) {
+	_ = s.proxy.SetWriteDeadline(time.Now().Add(100 * time.Millisecond))
+	if n, err := s.proxy.Write(raw); err != nil || n != len(raw) {
+		s.dropped("proxy write failed")
+	}
+}
+
+func (s *Split) readProxy() {
 	defer s.workers.Done()
 	buf := make([]byte, 65535)
 	for {
@@ -206,31 +235,42 @@ func (s *Split) readProxy(toTun chan<- []byte) {
 		if err != nil {
 			return
 		}
-		// Backpressure on public traffic cannot consume the overlay reply queue.
+		// Consume before the next read. Socket backpressure stays on the
+		// public side and cannot exhaust the overlay queue.
+		s.writeTun(buf[:length])
+	}
+}
+
+func (s *Split) writeOverlay(overlay <-chan []byte) {
+	defer s.workers.Done()
+	for {
 		select {
-		case toTun <- slices.Clone(buf[:length]):
 		case <-s.stop:
 			return
+		case packet := <-overlay:
+			s.writeTun(packet)
 		}
 	}
 }
 
-func (s *Split) writeTun(overlay, public <-chan []byte) {
-	defer s.workers.Done()
+func (s *Split) writeTun(packet []byte) {
 	for {
-		var packet []byte
-		select {
-		case <-s.stop:
+		tun := s.tun.Load()
+		if tun == nil {
 			return
-		case packet = <-overlay:
-		case packet = <-public:
 		}
-		if tun := s.tun.Load(); tun != nil {
-			_ = tun.file.SetWriteDeadline(time.Now().Add(100 * time.Millisecond))
-			if n, err := tun.file.Write(packet); err != nil || n != len(packet) {
-				s.dropped("TUN write failed")
-			}
+		tun.writeMu.Lock()
+		if s.tun.Load() != tun {
+			tun.writeMu.Unlock()
+			continue
 		}
+		_ = tun.file.SetWriteDeadline(time.Now().Add(100 * time.Millisecond))
+		n, err := tun.file.Write(packet)
+		tun.writeMu.Unlock()
+		if err != nil || n != len(packet) {
+			s.dropped("TUN write failed")
+		}
+		return
 	}
 }
 
@@ -261,7 +301,7 @@ func (s *Split) runNode(n *node, paths knownPaths, home string, protect func(int
 	n.history = history
 	var events eventHistory
 	events.record("node_started")
-	timer := time.NewTicker(100 * time.Millisecond)
+	timer := time.NewTimer(0)
 	defer timer.Stop()
 	wire, failed, closeNode := listenNode(n)
 	defer func() {
@@ -291,18 +331,50 @@ func (s *Split) runNode(n *node, paths knownPaths, home string, protect func(int
 			events.record("network_config_changed")
 			if next := applyManagedRoutes(effective, networks, n.managedRoutes); next != nil {
 				effective = next
-				s.routing.Store(newRoutingTable(effective))
+				table := newRoutingTable(effective)
+				if s.routing.Swap(table).json != table.json {
+					s.notifyRoutes()
+				}
 			}
 		}
 	}
 	n.tick(time.Now())
 	refreshRoutes()
+	var rearm bool
 	for {
+		if rearm {
+			rearm = false
+			var due, recheck time.Time
+			var deadline int64
+			waiting := false
+			if n == nil || forced || selected != activeUnderlay || (applied != nil && pending != nil && lostAddresses(applied.addresses, pending.addresses)) {
+				due = retryAt
+				if retry.until.After(due) {
+					due = retry.until
+				}
+			}
+			if n != nil {
+				deadline = n.deadline()
+				if applied != nil {
+					recheck = n.recheck.due
+					if due.IsZero() && activeUnderlay != 0 {
+						for _, link := range n.networks {
+							if link.ready && len(link.waiting) > 0 {
+								waiting = true
+								break
+							}
+						}
+					}
+				}
+			}
+			timer.Reset(nextNodeWake(time.Now(), deadline, n != nil, due, nextSnapshot, recheck, waiting))
+		}
 		select {
 		case <-s.stop:
 			return
 		case <-feed.request:
 			feed.reply <- n.status(nodeID, effective, events)
+			continue
 		case pkt := <-packets:
 			if n != nil {
 				n.push(time.Now(), pkt, tun, effective)
@@ -312,9 +384,15 @@ func (s *Split) runNode(n *node, paths knownPaths, home string, protect func(int
 			log.Warnln("ZeroTier UDP reader stopped: %v", err)
 			retire()
 			retry.failed(time.Now())
+			rearm = true
 		case pkt := <-wire:
 			n.wire(time.Now(), pkt)
-		case now := <-timer.C:
+		case <-s.changed:
+			timer.Reset(0)
+			continue
+		case <-timer.C:
+			rearm = true
+			now := time.Now()
 			network := s.underlay.Load()
 			var target uint64
 			if network != nil {
@@ -395,6 +473,7 @@ func (s *Split) runNode(n *node, paths knownPaths, home string, protect func(int
 				n.history = history
 				events.record("node_reopened")
 				applied = nil
+				nextSnapshot = time.Time{}
 				wire, failed, closeNode = listenNode(n)
 				log.Infoln("ZeroTier reopened its UDP sockets")
 				now = time.Now()

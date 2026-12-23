@@ -186,3 +186,27 @@ func (q neighborQueue) retry(now time.Time, resolve func(local, hop netip.Addr))
 		}
 	}
 }
+
+// SDK deadlines are Unix milliseconds. Recovery and maintenance use elapsed
+// time. A failed generation has no SDK to poll and sleeps until its retry.
+func nextNodeWake(now time.Time, deadline int64, live bool, retry, snapshot, recheck time.Time, waiting bool) time.Duration {
+	if !live {
+		return max(0, retry.Sub(now))
+	}
+	// Re-read the wall clock after a clock jump. A missing or stale SDK
+	// deadline must never cause a tight retry loop.
+	delay := time.Duration(min(int64(5000), deadline-now.UnixMilli())) * time.Millisecond
+	if delay <= 0 {
+		delay = 100 * time.Millisecond
+	}
+	for _, due := range [...]time.Time{retry, snapshot, recheck} {
+		if !due.IsZero() {
+			delay = min(delay, max(0, due.Sub(now)))
+		}
+	}
+	// Keep the original resolution while actively resolving neighbors.
+	if waiting {
+		delay = min(delay, 100*time.Millisecond)
+	}
+	return delay
+}

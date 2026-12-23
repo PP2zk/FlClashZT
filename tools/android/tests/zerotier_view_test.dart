@@ -2,6 +2,9 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:fl_clash/common/constant.dart' show packageName;
+import 'package:fl_clash/views/config/network.dart' show VpnSections;
+import 'package:flutter/services.dart';
 import 'package:fl_clash/plugins/app.dart';
 import 'package:fl_clash/providers/app.dart';
 import 'package:fl_clash/ui/icons/icons.dart';
@@ -27,6 +30,46 @@ class _Paths extends PathProviderPlatform {
 }
 
 void main() {
+  testWidgets(
+    'VPN battery status is read-only until tapped and refreshes on resume',
+    (tester) async {
+      tester.view.physicalSize = const Size(360, 800);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      var exempt = false;
+      var opens = 0;
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        const MethodChannel('$packageName/battery'),
+        (call) async {
+          if (call.method == 'vpnBatteryExempt') return exempt;
+          expect(call.method, 'vpnBatterySettings');
+          opens++;
+          return true;
+        },
+      );
+      await tester.pumpWidget(
+        const TestApp(
+          wrapInProviderScope: true,
+          locale: Locale('en'),
+          child: SingleChildScrollView(child: VpnSections()),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final hint = find.textContaining('Not exempt');
+      expect(opens, 0);
+      await tester.ensureVisible(hint);
+      await tester.tap(hint);
+      await tester.pumpAndSettle();
+      expect(opens, 1);
+      exempt = true;
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Exempt.'), findsOneWidget);
+      expect(opens, 1);
+    },
+  );
   testWidgets(
     'Network status, peer paths and backup actions on a narrow phone',
     (tester) async {

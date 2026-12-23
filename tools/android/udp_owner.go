@@ -1,9 +1,61 @@
 package sing_tun
 
 import (
+	"encoding/json"
 	"net"
+	"sync/atomic"
 	"time"
 )
+
+// PackageCache replaces the Android one-second package cache. It only
+// accepts a freshly resolved UID, never a port or a previous flow owner.
+// The handler holds its read lock across Resolve and its write lock across
+// Reset, so a late callback cannot publish an old permission after a reset.
+type PackageCache struct {
+	entries [128]atomic.Pointer[packageEntry]
+}
+
+type PackageDecision struct {
+	PackageName string
+	BypassProxy bool
+}
+
+type packageEntry struct {
+	uid      int
+	until    time.Time
+	decision PackageDecision
+}
+
+func (c *PackageCache) Reset() {
+	for i := range c.entries {
+		c.entries[i].Store(nil)
+	}
+}
+
+func (c *PackageCache) Resolve(uid int, fetch func(int) string) PackageDecision {
+	return c.resolveAt(uid, fetch, time.Now())
+}
+
+func (c *PackageCache) resolveAt(uid int, fetch func(int) string, now time.Time) PackageDecision {
+	if uid < 0 {
+		return PackageDecision{}
+	}
+	slot := &c.entries[uid%len(c.entries)]
+	if hit := slot.Load(); hit != nil && hit.uid == uid && now.Before(hit.until) {
+		// Monotonic time can pause during suspend. Also bound the wall
+		// interval, failing closed on a clock rollback or out-of-order call.
+		left := hit.until.Round(0).Sub(now.Round(0))
+		if left > 0 && left <= time.Second {
+			return hit.decision
+		}
+	}
+	var d PackageDecision
+	if json.Unmarshal([]byte(fetch(uid)), &d) != nil || d.PackageName == "" {
+		return PackageDecision{}
+	}
+	slot.Store(&packageEntry{uid, now.Add(time.Second), d})
+	return d
+}
 
 // A lane exists only while packets are pending. It never caches permission.
 // The global cap includes packets currently in Binder or waiting to retry.

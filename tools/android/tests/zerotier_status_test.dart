@@ -133,6 +133,7 @@ Future<void> main() async {
             'queueMs': 52,
             'retries': 2,
             'tuples': 3,
+            'trace': {'flowId': 94, 'generation': 2, 'uid': marker},
             'uid': marker,
           },
         },
@@ -167,7 +168,23 @@ Future<void> main() async {
         },
         {
           'timestampMs': now,
+          'event': 'UDP reply timeout',
+          'count': 1,
+          'udp': {
+            'flowId': 94,
+            'generation': 2,
+            'sendAgeMs': 60000,
+            'replyAgeMs': -1,
+            'sent': 5,
+            'received': 0,
+            'pending': 0,
+            'ip': marker,
+          },
+        },
+        {
+          'timestampMs': now,
           'event': 'TCP fake mapping missing',
+          'udp': {'flowId': marker, 'generation': 2},
           'count': 6,
           'owners': 1,
           'targets': 2,
@@ -186,8 +203,13 @@ Future<void> main() async {
     );
     final events = jsonDecode(offline)['directEvents'];
     check(
-      events.length == 5 &&
-          events[1]['owner'].length == 6 &&
+      events.length == 6 &&
+          events[4]['udp']['flowId'] == events[1]['owner']['trace']['flowId'] &&
+          events[4]['udp']['generation'] == 2 &&
+          events[4]['udp']['sendAgeMs'] == 60000 &&
+          events[4]['udp'].length == 6 &&
+          !events.last.containsKey('udp') &&
+          events[1]['owner'].length == 7 &&
           events[1]['owner']['tuples'] == 3 &&
           events[3]['dial']['code'] == 'success' &&
           !events[3].containsKey('owner') &&
@@ -206,6 +228,39 @@ Future<void> main() async {
           !offline.contains(marker) &&
           !offline.contains('timestampMs'),
       'offline redaction',
+    );
+    await incident.writeAsString(
+      jsonEncode([
+        for (final event in [
+          'service scheduling gap',
+          'core scheduling gap',
+          'UDP DNS relay degraded',
+        ])
+          {
+            'event': event,
+            'timestampMs': DateTime.now().millisecondsSinceEpoch,
+            'count': 1,
+            'pause': {
+              'awakeMs': 32312,
+              'sleepMs': 0,
+              'dnsStarted': 2,
+              'dnsWritten': 1,
+              'expiredQueries': -1,
+              'tunArrivals': marker,
+              'domain': marker,
+            },
+          },
+      ]),
+    );
+    final gaps = jsonDecode(
+      utf8.decode(await ZeroTierStatus.exportDiagnostics(home.path, 42, null)),
+    )['directEvents'];
+    check(
+      gaps.length == 3 &&
+          gaps.first['pause'].length == 4 &&
+          gaps.last['pause']['awakeMs'] == 32312 &&
+          !jsonEncode(gaps).contains(marker),
+      'pause redaction',
     );
     await incident.writeAsString('invalid');
     check(
