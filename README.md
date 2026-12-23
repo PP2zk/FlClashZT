@@ -4,7 +4,7 @@
 
 Use FlClash proxy rules and reach devices on ZeroTier from **one Android VPN**. No root or Shizuku required. For example, you can SSH to a workstation on a private network while another app accesses the internet directly.
 
-**[Download the stable APK · v2026122205](https://github.com/PP2zk/FlClashZT/releases/download/v2026122205/FlClashZT-2026122205-arm64.apk)** · [Latest release and checksums](https://github.com/PP2zk/FlClashZT/releases/latest)
+**[Download the stable APK · v2026122302](https://github.com/PP2zk/FlClashZT/releases/download/v2026122302/FlClashZT-2026122302-arm64.apk)** · [Latest release and checksums](https://github.com/PP2zk/FlClashZT/releases/latest)
 
 Requires Android 7.0 or later on arm64. The release package is `org.flclashzt.app`.
 
