@@ -1,10 +1,44 @@
 name: Android preview
-on: [push, pull_request, workflow_dispatch]
+on:
+  push:
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+  pull_request:
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+  workflow_dispatch:
 permissions:
   contents: read
 
 jobs:
+  tag-check:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 24
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      reused: ${{ steps.lookup.outputs.reused }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - id: lookup
+        name: Find a successful Android build for this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: python3 -B tools/android/ci_reuse.py
+
   verify:
+    needs: tag-check
+    # Build unless the tag check explicitly confirmed reuse.
+    if: >-
+      !cancelled() && (needs.tag-check.result != 'success' ||
+      needs.tag-check.outputs.reused != 'true')
     runs-on: ubuntu-24.04
     env:
       FLUTTER_SUPPRESS_ANALYTICS: "true"
