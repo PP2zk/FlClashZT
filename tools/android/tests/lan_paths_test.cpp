@@ -6,6 +6,81 @@
 #include <cassert>
 #include <fstream>
 #include "../overlay/lan_paths.hpp"
+#include "../overlay/hint_trace.hpp"
+
+static void checkHintTrace() {
+    using H = HintTrace;
+    H h;
+    h.note(42,0,123,H::Hello,true,H::Direct,1);
+    assert(!h.count);
+    h.watch(42,7,0);
+    const uint8_t ip[16]={1,2,3,4};
+    h.offer(42,1,ip,4,9993);
+    assert(h.candidate(42,7,1,false)->port==9993);
+    assert(!h.candidate(42,7,1,true) && !h.candidate(42,8,1,false));
+    h.watch(42,7,15000);
+    h.watch(42,7,30000);
+    assert(h.candidate(42,7,30000,false));
+    assert(!h.candidate(42,7,30001,false));
+    h.offer(42,30100,ip,16,12345);
+    assert(h.candidate(42,7,30101,true)->ip[3]==4);
+    h.note(42,100,100,H::Solicitation,false,H::Relay,1,90);
+    h.note(42,200,101,H::Solicitation,true,H::Relay,2,90);
+    h.note(42,300,102,H::Solicitation,false,H::Relay,1,91);
+    h.note(42,55000,103,H::Ack,false,H::Relay,0);
+    h.note(42,63000,104,H::Frame,true,H::Direct,0);
+    assert(h.count==5 && h.events[0].upstream==1 && h.events[1].upstream==1 &&
+           h.events[2].upstream==2 && h.events[1].result==2 && h.events[3].trace==7 &&
+           h.events[4].family==4 && h.events[4].packet==104);
+    h.watch(42,0,63001);
+    assert(!h.candidate(42,7,30101,true));
+    h.note(42,63002,105,H::Frame,false,H::Relay,0);
+    h.watch(43,8,0);
+    h.watch(43,8,90100);
+    h.offer(43,90101,ip,4,9993);
+    assert(h.candidate(43,8,90102,false));
+    h.note(43,90103,106,H::Echo,false,H::Direct,1);
+    h.watch(43,8,110000);
+    assert(!h.candidate(43,8,110001,false));
+    assert(h.count==5);
+    h.begin(1, 42);
+    h.capture(99, 100);
+    assert(h.read(1) == H::Tracked);
+    h.capture(42, 101);
+    h.queued(101);
+    h.received(42, 1);
+    assert(h.read(1) == (H::Tracked | H::Queued));
+    h.route(101, H::Relay);
+    h.sent(101, true);
+    h.received(99, 0);
+    assert(h.read(1) == (H::Tracked | H::Submitted | H::Relay));
+    h.received(42, 1);
+    h.received(42, 0);
+    assert(h.read(1) == (H::Tracked | H::Submitted | H::Relay | H::RxRelay));
+    h.begin(2, 42);
+    h.capture(42, 102);
+    h.route(102, H::Direct);
+    h.sent(102, false);
+    h.received(42, 0);
+    assert(h.read(2) == (H::Tracked | H::Direct | H::Failed));
+    h.begin(3, 43);
+    h.capture(43, 103);
+    h.queued(103);
+    h.dropped(103);
+    assert(h.read(3) == (H::Tracked | H::Dropped));
+    h.begin(4, 43);
+    h.capture(43, 104);
+    h.route(104, H::Expired);
+    h.sent(104, true);
+    h.begin(132, 44);
+    h.received(43, 1);
+    assert(!h.read(4) && h.read(132) == H::Tracked);
+    h.capture(44, 105);
+    h.sent(105, true);
+    h.received(44, 0);
+    assert(h.read(132) == (H::Tracked | H::Submitted | H::RxDirect));
+}
+
 
 static sockaddr_storage address(int af, const char *text, unsigned port) {
     sockaddr_storage a{};
@@ -18,6 +93,7 @@ static sockaddr_storage address(int af, const char *text, unsigned port) {
 
 int main(int argc, char **argv) {
     assert(argc == 2);
+    checkHintTrace();
     LanProbes probes;
     probes.begin(100);
     probes.pending = {42, 43};

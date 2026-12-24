@@ -43,14 +43,20 @@ type neighbor struct {
 	expires time.Time
 }
 
-// Session-local display data, never consulted when forwarding. Store each
-// observation at learning time, even while there is no status reader.
-type addressHistory map[uint64]map[netip.Addr]neighbor
+// The UI can show expired observations. Only fresh ones can supply a
+// bounded discovery hint. Neither is a source of forwarding entries.
+type historicalNeighbor struct {
+	neighbor
+	local    netip.Addr
+	localMAC uint64
+	retry    hintRetry
+}
+type addressHistory map[uint64]map[netip.Addr]historicalNeighbor
 
-func (h addressHistory) remember(network uint64, ip netip.Addr, entry neighbor) {
+func (h addressHistory) remember(network uint64, ip netip.Addr, entry historicalNeighbor) {
 	entries := h[network]
 	if entries == nil {
-		entries = make(map[netip.Addr]neighbor)
+		entries = make(map[netip.Addr]historicalNeighbor)
 		h[network] = entries
 	}
 	if _, exists := entries[ip]; !exists && len(entries) >= 256 {
@@ -91,7 +97,7 @@ func (a peerAddresses) collect(now time.Time, self, localMAC uint64, local []net
 
 func (h addressHistory) collect(network, self, localMAC uint64, local []netip.Prefix, past peerAddresses) {
 	for ip, entry := range h[network] {
-		past.add(self, localMAC, local, ip, entry)
+		past.add(self, localMAC, local, ip, entry.neighbor)
 	}
 }
 
@@ -227,6 +233,10 @@ func statusRequested(path string) bool {
 }
 
 func publishStatus(name string, snapshot runtimeStatus) error {
+	return writeSnapshot(name, snapshot)
+}
+
+func writeSnapshot(name string, snapshot any) error {
 	f, err := os.CreateTemp(filepath.Dir(name), ".status-*")
 	if err != nil {
 		return err

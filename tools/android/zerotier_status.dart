@@ -361,6 +361,170 @@ class ZeroTierStatus {
       // An unreadable history must not block a live status export.
     }
     report['directEvents'] = events;
+    // The current node snapshot is session-local. Read the private journal
+    // independently so a stop or restart cannot hide the preceding incident.
+    final paths = <Map<String, dynamic>>[];
+    try {
+      final file = File('$home/embedded-zerotier/path-history.json');
+      if (await file.length() <= 32768) {
+        final rows = jsonDecode(await file.readAsString());
+        if (rows is List && rows.length <= 96) {
+          for (final row in rows) {
+            if (row is! Map) continue;
+            final stamp = row['timestampMs'];
+            final event = row['event'];
+            final trace = row['trace'];
+            const actions = {
+              'path_observed',
+              'path_probed',
+              'path_retired',
+              'target_heard',
+              'target_traffic',
+              'peer_unmapped', // Older journals
+              'public_probe',
+              'public_skipped',
+              'public_verified',
+              'wire',
+              'neighbor_hint',
+              'hint_state',
+              'neighbor_confirmed',
+              'neighbor_missing',
+              'neighbor_noncanonical',
+              'sdk_peer_missing',
+              'no_direct_path',
+              'inspection_failed',
+              'demand_expired',
+            };
+            if (stamp is! int ||
+                stamp > now ||
+                stamp <= now - 86400000 ||
+                (!_events.contains(event) && !actions.contains(event)))
+              continue;
+            final probe = row['probe'];
+            final generation = probe is Map ? probe['generation'] : null;
+            final wire = row['wire'];
+            final tag = wire is Map ? wire['tag'] : null;
+            final slot = wire is Map ? wire['slot'] : null;
+            final hint = row['hint'];
+            final attempt = hint is Map ? hint['attempt'] : null;
+            paths.add({
+              if (const {
+                    'public_probe',
+                    'public_skipped',
+                    'public_verified',
+                  }.contains(event) &&
+                  probe is Map &&
+                  probe['family'] is int &&
+                  const {4, 6}.contains(probe['family']) &&
+                  const {
+                    'direct',
+                    'history',
+                    'rendezvous',
+                  }.contains(probe['source']) &&
+                  const {
+                    'submitted',
+                    'failed',
+                    'skipped',
+                    'lookup',
+                    'verified',
+                  }.contains(probe['result']))
+                'probe': {
+                  'family': probe['family'],
+                  'source': probe['source'],
+                  'result': probe['result'],
+                  if (generation is int &&
+                      generation > 0 &&
+                      generation <= 0xffffffff)
+                    'generation': generation,
+                  for (final key in ['history', 'offer'])
+                    if (const {'same', 'different'}.contains(probe[key]))
+                      key: probe[key],
+                },
+              if (event == 'wire' &&
+                  wire is Map &&
+                  const {
+                    'frame',
+                    'multicast',
+                    'control',
+                    'hello',
+                    'echo',
+                    'push',
+                    'rendezvous',
+                    'ack',
+                    'handshake_ack',
+                    'solicitation',
+                  }.contains(wire['kind']) &&
+                  const {
+                    'received',
+                    'submitted',
+                    'failed',
+                  }.contains(wire['result']) &&
+                  wire['family'] is int &&
+                  const {4, 6}.contains(wire['family']))
+                'wire': {
+                  'kind': wire['kind'],
+                  'family': wire['family'],
+                  'result': wire['result'],
+                  if (slot is int &&
+                      slot > 0 &&
+                      slot <= 32 &&
+                      row['path'] == 'RELAY')
+                    'slot': slot,
+                  if (tag is String &&
+                      tag.length == 12 &&
+                      RegExp(r'^[a-f0-9]{12}$').hasMatch(tag))
+                    'tag': tag,
+                },
+              if ((event == 'neighbor_hint' || event == 'hint_state') &&
+                  hint is Map &&
+                  attempt is int &&
+                  attempt >= 1 &&
+                  attempt <= 5)
+                'hint': {
+                  'attempt': attempt,
+                  for (final key in ['identityReady', 'upstreamPath'])
+                    if (hint[key] is bool) key: hint[key],
+                  if (const {
+                    'DIRECT',
+                    'RELAY',
+                    'EXPIRED',
+                  }.contains(hint['route']))
+                    'route': hint['route'],
+                  if (const {'DIRECT', 'RELAY'}.contains(hint['firstPeerRx']))
+                    'firstPeerRx': hint['firstPeerRx'],
+                  if (const {
+                    'queued',
+                    'waiting',
+                    'submitted',
+                    'failed',
+                    'dropped',
+                    'unknown',
+                    'not_observed',
+                  }.contains(hint['tx']))
+                    'tx': hint['tx'],
+                },
+              'ageMs': now - stamp,
+              'event': event,
+              if (trace is int && trace > 0 && trace <= 0xffffffff)
+                'trace': trace,
+              if (const {
+                'DIRECT',
+                'RELAY',
+                'EXPIRED',
+                'UNKNOWN',
+              }.contains(row['path']))
+                'path': row['path'],
+              if (row['peerActivity'] == true) 'peerActivity': true,
+            });
+          }
+        }
+      }
+    } on FileSystemException {
+      // No node has started yet.
+    } on FormatException {
+      // Preserve the other diagnostics if the journal is unreadable.
+    }
+    report['pathEvents'] = paths;
     return utf8.encode(const JsonEncoder.withIndent('  ').convert(report));
   }
 

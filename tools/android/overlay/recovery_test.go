@@ -74,9 +74,9 @@ func TestDemandRecovery(t *testing.T) {
 		{"idle", -1, false, false, false, 0},
 		{"single", 0, false, false, false, 0},
 		{"burst", 2, false, false, false, 1},
-		{"peer responds", 40, true, true, false, 6},
-		{"offline destination", 40, false, true, false, 3},
-		{"node silent", 40, false, false, true, 3},
+		{"control traffic only", 40, true, true, false, 4},
+		{"offline destination", 40, false, true, false, 4},
+		{"node silent", 40, false, false, true, 4},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var w pathWatch
@@ -87,12 +87,19 @@ func TestDemandRecovery(t *testing.T) {
 				if sec <= tc.sendUntil {
 					w.sent(now, d)
 				}
-				if w.check(now, func(dest destination, since time.Time, stale bool) (bool, bool) {
-					if dest != d || (stale && (since.IsZero() || sec < 20)) {
+				if w.check(now, func(dest destination, since time.Time, stale bool) inspection {
+					if dest != d || (stale && (since.IsZero() || sec < 6)) {
 						t.Fatal("unverified target or early retirement")
 					}
 					probes++
-					return tc.reply, tc.other
+					var result inspection
+					if tc.reply {
+						result |= targetHeard
+					}
+					if tc.other {
+						result |= anyHeard
+					}
+					return result
 				}) {
 					if sec < 30 {
 						t.Fatal("early restart")
@@ -184,6 +191,47 @@ func TestNextNodeWake(t *testing.T) {
 		got := nextNodeWake(now, now.UnixMilli()+tc.sdk, tc.live, tc.retry, tc.snapshot, tc.recheck, tc.waiting)
 		if got != tc.want*time.Millisecond {
 			t.Errorf("%s got %v, want %d ms", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestShortDemandIsolation(t *testing.T) {
+	d := destination{1, netip.MustParseAddr("192.0.2.1")}
+	other := destination{2, netip.MustParseAddr("2001:db8::2")}
+	for _, reply := range []bool{false, true} {
+		var w pathWatch
+		start := time.Unix(1000, 0)
+		attempts := 0
+		for sec := 0; sec < 12; sec++ {
+			now := start.Add(time.Duration(sec) * time.Second)
+			if sec == 0 || sec == 3 || sec == 6 {
+				w.sent(now, d)
+			}
+			if reply && sec == 4 {
+				w.received(now, d, func() inspection { return viaDirect })
+			}
+			w.sent(now, other)
+			if w.check(now, func(k destination, since time.Time, stale bool) inspection {
+				if k == other {
+					return targetHeard | anyHeard
+				}
+				attempts++
+				if attempts == 1 {
+					if stale || !since.Equal(start) || sec < 2 || sec > 3 {
+						t.Fatalf("first check at %d", sec)
+					}
+					return anyHeard | mappedPeer | pathProbed
+				}
+				if !stale || now.Sub(since) < 4*time.Second || sec > 8 {
+					t.Fatalf("stale check at %d", sec)
+				}
+				return anyHeard | mappedPeer | pathRetired
+			}) {
+				t.Fatal("healthy peer disrupted")
+			}
+		}
+		if attempts != map[bool]int{true: 1, false: 2}[reply] {
+			t.Fatal(reply, attempts)
 		}
 	}
 }

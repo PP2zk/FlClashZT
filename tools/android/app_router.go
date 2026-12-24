@@ -132,9 +132,9 @@ func (r *AppRouter) SetUnderlay(handle uint64, addresses string, losing, interne
 			r.health.event("network selected")
 		}
 		next := &appState{enabled: old.enabled, handle: handle, addresses: addresses, generation: old.generation + 1, selected: time.Now()}
-		next.dns.PreferIPv4.Store(!internetV6)
+		next.dns.NoInternetV6.Store(!internetV6)
 		r.resetLocked(next)
-	} else if old.dns.PreferIPv4.Swap(!internetV6) != !internetV6 {
+	} else if old.dns.NoInternetV6.Swap(!internetV6) != !internetV6 {
 		r.health.event("IPv6 capability changed")
 	}
 }
@@ -144,7 +144,7 @@ func (r *AppRouter) SetAccess(enabled bool) {
 	defer r.mu.Unlock()
 	old := r.state.Load()
 	next := &appState{enabled: enabled, handle: old.handle, addresses: old.addresses, generation: old.generation, selected: old.selected}
-	next.dns.PreferIPv4.Store(old.dns.PreferIPv4.Load())
+	next.dns.NoInternetV6.Store(old.dns.NoInternetV6.Load())
 	r.resetLocked(next)
 }
 
@@ -209,12 +209,22 @@ func timelyDial(ctx context.Context, conn net.Conn, err error) (net.Conn, error)
 	return conn, nil
 }
 
+// The stable TUN captures ::/0 even without a physical IPv6 route.
+// Managed traffic already went to ZeroTier. With proxy IPv6 disabled,
+// only verified direct owners on a usable link can use the remaining IPv6.
+func (r *AppRouter) unavailable6(s *appState, ip netip.Addr) bool {
+	return r.blocked(ip) && (s.handle == 0 || s.dns.NoInternetV6.Load())
+}
+
 func (r *AppRouter) tcp(conn net.Conn, m M.Metadata) (bool, error) {
 	s := r.state.Load()
 	deadline := time.Now().Add(10 * time.Second)
 	initialUID := -1
 	var initialHost string
 	for attempt := 0; s.enabled && attempt < 2; attempt++ {
+		if r.unavailable6(s, m.Destination.Addr) {
+			return true, errors.New("no physical IPv6 route")
+		}
 		uid, direct := r.classify(s, "TCP", m.Source.Unwrap().TCPAddr(), m.Destination.Unwrap().TCPAddr())
 		if attempt > 0 && (uid != initialUID || !direct) {
 			return true, net.ErrClosed
@@ -370,7 +380,7 @@ func (r *AppRouter) dispatch(s *appState, k udpTuple, p appPacket, uid int, dire
 		info.Reason = "changed"
 		uid, direct = -1, false
 	}
-	bypass := direct && uid >= 0
+	bypass := direct && uid >= 0 && !r.unavailable6(s, k.dst.Addr())
 	blocked := !bypass && r.blocked(k.dst.Addr())
 	h := r.history(k, now)
 	trace := h.trace

@@ -145,8 +145,8 @@ func (s *Split) ReplaceTun(fd int, routes string) {
 	}
 }
 
-func (s *Split) SetUnderlay(handle uint64, addresses string) {
-	network := &underlay{handle: handle}
+func (s *Split) SetUnderlay(handle uint64, addresses, device string, internetV6 bool) {
+	network := &underlay{handle: handle, device: device, internetV6: internetV6}
 	for _, text := range strings.Split(addresses, ",") {
 		prefix, err := netip.ParsePrefix(text)
 		if err == nil && !prefix.Addr().Is4In6() && prefix.Addr().IsGlobalUnicast() {
@@ -154,7 +154,6 @@ func (s *Split) SetUnderlay(handle uint64, addresses string) {
 		}
 	}
 	s.underlay.Store(network)
-	s.notifyRoutes()
 	select {
 	case s.changed <- struct{}{}:
 	default: // the reader takes the latest complete snapshot
@@ -299,8 +298,17 @@ func (s *Split) runNode(n *node, paths knownPaths, home string, protect func(int
 	nodeID := n.idString()
 	history := make(addressHistory)
 	n.history = history
+	public := openPublic(home, nodeID, time.Now(), networks)
+	defer func() { public.save(time.Now()) }()
+	n.public = public
+	generation := uint32(1)
+	n.generation = generation
 	var events eventHistory
-	events.record("node_started")
+	journal := openPathJournal(home)
+	defer journal.close()
+	n.watch.journal = journal
+	record := func(event string) { events.record(event); journal.add(event, 0, 0) }
+	record("node_started")
 	timer := time.NewTimer(0)
 	defer timer.Stop()
 	wire, failed, closeNode := listenNode(n)
@@ -328,7 +336,7 @@ func (s *Split) runNode(n *node, paths knownPaths, home string, protect func(int
 	effective := networks
 	refreshRoutes := func() {
 		if n.configure() {
-			events.record("network_config_changed")
+			record("network_config_changed")
 			if next := applyManagedRoutes(effective, networks, n.managedRoutes); next != nil {
 				effective = next
 				table := newRoutingTable(effective)
@@ -367,7 +375,11 @@ func (s *Split) runNode(n *node, paths knownPaths, home string, protect func(int
 					}
 				}
 			}
-			timer.Reset(nextNodeWake(time.Now(), deadline, n != nil, due, nextSnapshot, recheck, waiting))
+			delay := nextNodeWake(time.Now(), deadline, n != nil, due, nextSnapshot, recheck, waiting)
+			if n != nil && len(n.watch.pending) > 0 {
+				delay = min(delay, time.Second)
+			}
+			timer.Reset(delay)
 		}
 		select {
 		case <-s.stop:
@@ -377,10 +389,14 @@ func (s *Split) runNode(n *node, paths knownPaths, home string, protect func(int
 			continue
 		case pkt := <-packets:
 			if n != nil {
+				idle := len(n.watch.pending) == 0
 				n.push(time.Now(), pkt, tun, effective)
+				if idle && len(n.watch.pending) > 0 {
+					rearm = true
+				}
 			}
 		case err := <-failed:
-			events.record("reader_failed")
+			record("reader_failed")
 			log.Warnln("ZeroTier UDP reader stopped: %v", err)
 			retire()
 			retry.failed(time.Now())
@@ -402,7 +418,7 @@ func (s *Split) runNode(n *node, paths knownPaths, home string, protect func(int
 				hasObservedNetwork = true
 				if n != nil {
 					if err := bindNetwork(n.sockets, target); err != nil {
-						events.record("binding_failed")
+						record("binding_failed")
 						log.Warnln("ZeroTier initial network binding failed: %v", err)
 						retire()
 						retry.failed(now)
@@ -428,26 +444,26 @@ func (s *Split) runNode(n *node, paths knownPaths, home string, protect func(int
 			}
 			changed := target != activeUnderlay || (applied != nil && network != nil && lostAddresses(applied.addresses, network.addresses))
 			if n != nil && !changed && target != 0 && n.stalled(now) && !now.Before(cooldown) {
-				events.record("demand_stalled")
+				record("demand_stalled")
 				log.Warnln("ZeroTier demand persisted without peer replies after probing")
 				cooldown = now.Add(2 * time.Minute)
 				forced = true
 			}
 			if (changed || forced || n == nil) && !now.Before(retryAt) && !now.Before(retry.until) {
 				if changed && n != nil {
-					events.record("underlay_changed")
+					record("underlay_changed")
 				}
 				retire()
 				sockets, err := openNodeSockets(protect, ports)
 				if err != nil {
-					events.record("socket_open_failed")
+					record("socket_open_failed")
 					log.Warnln("ZeroTier could not reopen its Android UDP sockets: %v", err)
 					retry.failed(time.Now())
 					continue
 				}
 				if target != 0 {
 					if err := bindNetwork(sockets.connections, target); err != nil {
-						events.record("binding_failed")
+						record("binding_failed")
 						log.Warnln("ZeroTier network binding failed: %v", err)
 						for _, socket := range sockets.connections {
 							_ = socket.Close()
@@ -458,7 +474,7 @@ func (s *Split) runNode(n *node, paths knownPaths, home string, protect func(int
 				}
 				next, err := sockets.start(home, paths, networks)
 				if err != nil {
-					events.record("node_start_failed")
+					record("node_start_failed")
 					log.Warnln("ZeroTier could not switch Android networks: %v", err)
 					retry.failed(time.Now())
 					continue
@@ -469,16 +485,22 @@ func (s *Split) runNode(n *node, paths knownPaths, home string, protect func(int
 				if nextID := n.idString(); nextID != nodeID {
 					clear(history)
 					nodeID = nextID
+					public = openPublic(home, nodeID, time.Now(), networks)
 				}
 				n.history = history
-				events.record("node_reopened")
+				n.public = public
+				n.watch.journal = journal
+				record("node_reopened")
 				applied = nil
+				generation++
+				n.generation = generation
 				nextSnapshot = time.Time{}
 				wire, failed, closeNode = listenNode(n)
 				log.Infoln("ZeroTier reopened its UDP sockets")
 				now = time.Now()
 			}
 			if n != nil && network != nil && target == activeUnderlay && network != applied && (!changed || applied == nil) {
+				n.linkChanged(applied, network)
 				n.setLocalAddresses(network.addresses)
 				applied = network
 				nextSnapshot = now.Add(5 * time.Second)
@@ -491,6 +513,7 @@ func (s *Split) runNode(n *node, paths knownPaths, home string, protect func(int
 			}
 			if n != nil && applied != nil && !now.Before(nextSnapshot) {
 				n.refreshPaths()
+				public.save(now)
 				nextSnapshot = now.Add(5 * time.Second)
 			}
 			if n != nil && now.UnixMilli() >= n.deadline() {

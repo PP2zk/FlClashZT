@@ -25,17 +25,9 @@ internal fun supportsInternetV6(addresses: List<InetAddress>, defaultRoute: Bool
             (it.address[0].toInt() and 0xfe) != 0xfc
     }
 
-// Keep the native stack dual-stack, but expose only usable families to Android.
-internal data class V6Plan(val address: Boolean, val directDefault: Boolean) {
-    companion object {
-        fun forLink(proxy: Boolean, physical: Boolean, managed: Collection<CIDR>) =
-            V6Plan(proxy || physical || managed.any { it.address is Inet6Address }, physical && !proxy)
-    }
-}
-
 // Only extra Android routes need a withdrawal guard on the old descriptor.
 // The bridge still routes against the full controller snapshot.
-internal class TunRoutes(private val base: List<CIDR>, managed: Collection<CIDR>, val v6: V6Plan = V6Plan(false, false)) {
+internal class TunRoutes(private val base: List<CIDR>, managed: Collection<CIDR>) {
     private data class Span(val size: Int, val start: BigInteger, val end: BigInteger)
 
     private fun CIDR.span(): Span {

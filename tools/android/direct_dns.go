@@ -48,13 +48,13 @@ type queryKey struct {
 }
 
 type DirectDNS struct {
-	PreferIPv4 atomic.Bool
-	mu         sync.Mutex
-	pending    map[queryKey]*directQuery
-	running    map[queryKey]int
-	active     int
-	changed    chan struct{}
-	health     *directHealth
+	NoInternetV6 atomic.Bool
+	mu           sync.Mutex
+	pending      map[queryKey]*directQuery
+	running      map[queryKey]int
+	active       int
+	changed      chan struct{}
+	health       *directHealth
 }
 type directQuery struct {
 	done                    chan struct{}
@@ -246,7 +246,7 @@ func (d *DirectDNS) addresses(ctx context.Context, handle uint64, host string, l
 
 // Order only private address slices. Keep IPv6 candidates for specific routes.
 func (d *DirectDNS) Order(ips []netip.Addr) {
-	if d.PreferIPv4.Load() {
+	if d.NoInternetV6.Load() {
 		slices.SortStableFunc(ips, func(a, b netip.Addr) int {
 			if a.Is4() == b.Is4() {
 				return 0
@@ -336,7 +336,7 @@ func (s *appState) retryable(err error, host string) bool {
 	if s.handle == 0 || time.Since(s.selected) > time.Second || dialReason("", err) != "" {
 		return false
 	}
-	if ip, e := netip.ParseAddr(host); e == nil && ip.Is6() && s.dns.PreferIPv4.Load() {
+	if ip, e := netip.ParseAddr(host); e == nil && ip.Is6() && s.dns.NoInternetV6.Load() {
 		return false
 	}
 	return errors.Is(err, syscall.ENETUNREACH) || errors.Is(err, syscall.EHOSTUNREACH) || errors.Is(err, syscall.EADDRNOTAVAIL)

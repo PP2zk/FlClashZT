@@ -144,13 +144,13 @@ func (th *TunHandler) resolveOwner(source, target net.Addr) (int, connectionOwne
 	return uid, th.packages.Resolve(uid, th.callbacks.ResolvePackage)""",
     ), (
         "func StopTun() {",
-        """func UpdateZeroTierNetwork(generation, network int64, addresses string, losing, internetV6 bool) {
+        """func UpdateZeroTierNetwork(generation, network int64, addresses, device string, losing, internetV6 bool) {
 	defer recoverExport("updateZeroTierNetwork")
 	tunLock.Lock()
 	defer tunLock.Unlock()
 	if tunHandler != nil && tunHandler.generation == generation {
 		if tunHandler.apps != nil { tunHandler.apps.SetUnderlay(uint64(network), addresses, losing, internetV6) }
-		if tunHandler.overlay != nil { tunHandler.overlay.SetUnderlay(uint64(network), addresses) }
+		if tunHandler.overlay != nil { tunHandler.overlay.SetUnderlay(uint64(network), addresses, device, internetV6) }
 	}
 }
 
@@ -202,8 +202,8 @@ func StopTun() {""",
         "uid, err := c.handler.ResolveUid(int32(protocol), source, target)\n\tif err != nil {\n\t\treturn -4",
     ), (
         "func StopTun() {",
-        """func UpdateZeroTierNetwork(generation, network int64, addresses string, losing, internetV6 bool) {
-	core.UpdateZeroTierNetwork(generation, network, addresses, losing, internetV6)
+        """func UpdateZeroTierNetwork(generation, network int64, addresses, device string, losing, internetV6 bool) {
+	core.UpdateZeroTierNetwork(generation, network, addresses, device, losing, internetV6)
 }
 
 func UpdateAppAccess(enabled bool) { core.UpdateAppAccess(enabled) }
@@ -227,8 +227,8 @@ func StopTun() {""",
         "                override fun routesChanged() = notifyRoutes()",
     ), (
         "    fun stopTun() = Mobile.stopTun()",
-        """    fun updateZeroTierNetwork(generation: Long, network: Long, addresses: String, losing: Boolean, internetV6: Boolean) =
-        Mobile.updateZeroTierNetwork(generation, network, addresses, losing, internetV6)
+        """    fun updateZeroTierNetwork(generation: Long, network: Long, addresses: String, device: String, losing: Boolean, internetV6: Boolean) =
+        Mobile.updateZeroTierNetwork(generation, network, addresses, device, losing, internetV6)
 
     fun updateAppAccess(enabled: Boolean) = Mobile.updateAppAccess(enabled)
 
@@ -259,14 +259,14 @@ def observe_zerotier_underlay(root):
         "    @Volatile var dnsList: List<InetAddress> = emptyList(),",
         """    @Volatile var dnsList: List<InetAddress> = emptyList(),
     @Volatile var capabilities: NetworkCapabilities? = null,
+    @Volatile var device: String = "",
     @Volatile var internetV6: Boolean = false,
     @Volatile var addresses: List<String> = emptyList(),""",
     ), (
         "object NetworkObserver {",
         """object NetworkObserver {
-    private data class Underlay(val network: Network, val addresses: List<String>, val internetV6: Boolean, val losing: Boolean)
+    private data class Underlay(val network: Network, val addresses: List<String>, val device: String, val internetV6: Boolean, val losing: Boolean)
     @Volatile private var selectedUnderlay: Underlay? = null
-    val internetV6: Boolean get() = selectedUnderlay?.internetV6 == true
     private var generation: Long? = null
 
     @Synchronized
@@ -286,7 +286,7 @@ def observe_zerotier_underlay(root):
             val caps = info.capabilities ?: return@mapNotNull null
             val losing = info.priorityPenalty > 0
             UnderlayCandidate(
-                Underlay(entry.key, info.addresses, info.internetV6, losing),
+                Underlay(entry.key, info.addresses, info.device, info.internetV6, losing),
                 caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
                 losing, networkPriority(entry), entry.key.networkHandle,
             )
@@ -296,7 +296,7 @@ def observe_zerotier_underlay(root):
             generation?.let {
                 Core.updateZeroTierNetwork(
                     it, selected?.network?.networkHandle ?: 0L, selected?.addresses.orEmpty().joinToString(","),
-                    selected?.losing == true, selected?.internetV6 == true,
+                    selected?.device.orEmpty(), selected?.losing == true, selected?.internetV6 == true,
                 )
             }
         }
@@ -313,6 +313,7 @@ def observe_zerotier_underlay(root):
         override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
             networkInfos[network]?.apply {
                 dnsList = linkProperties.dnsServers
+                device = linkProperties.interfaceName.orEmpty()
                 internetV6 = supportsInternetV6(
                     linkProperties.linkAddresses.map { it.address },
                     linkProperties.routes.any { it.isDefaultRoute && it.destination.address is Inet6Address },
@@ -371,11 +372,11 @@ import kotlinx.coroutines.launch""",
         "            addDnsServers(options)\n"
         "            setMtu(options.tunMtu)\n"
         "            configureAccessControl(options)",
-        """    private fun buildTun(options: VpnOptions, plan: V6Plan, managed: List<CIDR>): Pair<Int, TunRoutes> {
+        """    private fun buildTun(options: VpnOptions, managed: List<CIDR>): Pair<Int, TunRoutes> {
         return with(Builder()) {
             val base = mutableListOf<CIDR>()
-            addAddressAndRoutes(options, plan, base)
-            val routes = TunRoutes(base, managed, plan)
+            addAddressAndRoutes(options, base)
+            val routes = TunRoutes(base, managed)
             routes.extra.forEach { addRoute(it.address, it.prefixLength) }
             addDnsServers(options)
             setMtu(1280)""",
@@ -400,8 +401,7 @@ import kotlinx.coroutines.launch""",
             .put("mtu", 1280)
             .put("congestion-controller", options.congestionController.orEmpty())
         synchronized(tunLock) {
-            val plan = V6Plan.forLink(options.ipv6, NetworkObserver.internetV6, zeroTier.routes)
-            val (fd, routes) = buildTun(options, plan, zeroTier.routes)
+            val (fd, routes) = buildTun(options, zeroTier.routes)
             managedRoutesGeneration = generation
             access = policy""",
     ), (
@@ -410,14 +410,14 @@ import kotlinx.coroutines.launch""",
         "                        notifyRoutes = { changes.trySend(Unit) },",
     ), (
         "                        options = options.tunOptions,",
-        """                        options = combinedSettings.put("tunIPv6", plan.address)
+        """                        options = combinedSettings
                             .put("tunRoutes", JSONArray(routes.prefixes()))
                             .put("baseRoutes", JSONArray(routes.basePrefixes())).toString(),""",
     ), (
         '                ) { "Core rejected the tun file descriptor" }',
         '                ) { "Core rejected the tun file descriptor" }\n'
         "                NetworkObserver.attach(generation)\n"
-        "                if (zeroTier.hasNetworks || !options.ipv6) watchManagedRoutes(generation, options, routes, changes)",
+        "                if (zeroTier.hasNetworks) watchManagedRoutes(generation, options, routes, changes)",
     ), (
         "    private fun Builder.addAddressAndRoutes(options: VpnOptions) {",
         """    private fun watchManagedRoutes(
@@ -427,7 +427,6 @@ import kotlinx.coroutines.launch""",
         managedRoutesJob = CoroutineScope(Dispatchers.Default).launch {
             var installed = initial
             var lastRoutes: String? = null
-            var lastPhysicalV6 = false
             // One queue per generation. Callbacks only signal, never enter
             // tunLock or call back into Go. Reconcile missed signals as well.
             changes.trySend(Unit)
@@ -437,19 +436,16 @@ import kotlinx.coroutines.launch""",
                     synchronized(tunLock) {
                         if (managedRoutesGeneration != generation) return@launch
                         val json = Core.managedZeroTierRoutes(generation) ?: return@launch
-                        val physical = NetworkObserver.internetV6
-                        if (json == lastRoutes && physical == lastPhysicalV6) return@synchronized
+                        if (json == lastRoutes) return@synchronized
                         val wanted = ZeroTierNetworks.managedRoutes(json)
-                        val plan = V6Plan.forLink(options.ipv6, physical, wanted)
-                        if (plan != installed.v6 || installed.needsReplacement(wanted)) {
-                            val (fd, updated) = buildTun(options, plan, wanted)
+                        if (installed.needsReplacement(wanted)) {
+                            val (fd, updated) = buildTun(options, wanted)
                             val extra = JSONObject().put("routes", JSONArray(updated.prefixes()))
                                 .put("base", JSONArray(updated.basePrefixes())).toString()
                             if (!Core.replaceZeroTierTun(generation, fd, extra)) return@launch
                             installed = updated
                         }
                         lastRoutes = json
-                        lastPhysicalV6 = physical
                     }
                 } catch (error: Exception) {
                     GlobalState.log("Unable to update ZeroTier routes: $error")
@@ -460,7 +456,7 @@ import kotlinx.coroutines.launch""",
         }
     }
 
-    private fun Builder.addAddressAndRoutes(options: VpnOptions, plan: V6Plan, base: MutableList<CIDR>) {""",
+    private fun Builder.addAddressAndRoutes(options: VpnOptions, base: MutableList<CIDR>) {""",
     ), (
         "            routes = options::getIpv4RouteAddress,", "            base = base,\n            routes = options::getIpv4RouteAddress,",
     ), (
@@ -473,15 +469,15 @@ import kotlinx.coroutines.launch""",
             }
             addRoutes(
                 routes = options::getIpv6RouteAddress,""",
-        """        if (plan.address) {
-            val ipv6Address = IPV6_ADDRESS.toCIDR()
-            addAddress(ipv6Address.address, ipv6Address.prefixLength)
-        }
-        if (plan.directDefault) {
+        """        // Replacing a TUN rebinds VpnService even if the VPN network stays
+        // the same. Keep both virtual families across physical handovers.
+        val ipv6Address = IPV6_ADDRESS.toCIDR()
+        addAddress(ipv6Address.address, ipv6Address.prefixLength)
+        if (!options.ipv6) {
+            // Capture IPv6 for ZeroTier and verified direct apps only.
             addRoute(NET_ANY6, 0)
             base.add(CIDR(java.net.InetAddress.getByName(NET_ANY6), 0))
-        }
-        if (options.ipv6) {
+        } else {
             addRoutes(
                 base = base,
                 routes = options::getIpv6RouteAddress,""",
@@ -974,14 +970,135 @@ def configure_app(root, application_id):
          (span("  /// A row with a subtitle", "  @override\n  Widget build(BuildContext context) {\n    final colorScheme = context.colorScheme;\n    return DecoratedBox("), ""))
 
 
+def trace_neighbor_hints(zerotier):
+    # Correlate only explicitly armed solicitations, before armor changes the ID.
+    shutil.copyfile(HERE / "overlay/hint_trace.hpp", zerotier / "node/hint_trace.hpp")
+    edit(zerotier, "node/Switch.hpp", (
+        "#include <list>", '#include <list>\n#include "hint_trace.hpp"',
+    ), (
+        "Switch(const RuntimeEnvironment* renv);",
+        "Switch(const RuntimeEnvironment* renv);\n\tHintTrace flClashHints;",
+    ))
+    edit(zerotier, "node/Peer.cpp", (
+        "\t_lastReceive = now;\n",
+        "\t_lastReceive = now;\n\tRR->sw->flClashHints.received(address().toInt(), hops);\n",
+    ))
+    # Capture wire IDs after armor. Queue tracking uses the original ID.
+    signature = ("void _sendViaSpecificPath(void* tPtr, SharedPtr<Peer> peer, SharedPtr<Path> viaPath, "
+                 "uint16_t userSpecifiedMtu, int64_t now, Packet& packet, bool encrypt, int32_t flowId")
+    edit(zerotier, "node/Switch.hpp", (signature + ");", signature + ", unsigned route=HintTrace::Direct, uint64_t upstream=0);"))
+    definition = signature.replace("void _", "void Switch::_")
+    edit(zerotier, "node/Switch.cpp", (definition + ")", definition + ", unsigned route, uint64_t upstream)"),
+         ("if ((! relay) || (! (viaPath = relay->getAppropriatePath(now, false, flowId)))) {",
+          "if (relay) rootID = relay->address().toInt();\n"
+          "\t\t\t\tif ((! relay) || (! (viaPath = relay->getAppropriatePath(now, false, flowId)))) {"))
+    edit(zerotier, "node/IncomingPacket.cpp", (
+        "const SharedPtr<Peer> rendezvousWith(RR->topology->getPeer(tPtr, with));",
+        "const SharedPtr<Peer> rendezvousWith(RR->topology->getPeer(tPtr, with));\n"
+        "\t\tRR->sw->flClashHints.note(with.toInt(), RR->node->now(), packetId(), HintTrace::Rendezvous, "
+        "_path->address().isV4(), 0, 0);",
+    ))
+    # Only accept a parsed recommendation after the upstream and SDK path checks.
+    guard = "if (RR->node->shouldUsePathForZeroTierTraffic(tPtr, with, _path->localSocket(), atAddr)) {"
+    edit(zerotier, "node/IncomingPacket.cpp", (guard, guard + """
+                    if (atAddr.ipScope() == InetAddress::IP_SCOPE_GLOBAL)
+                        RR->sw->flClashHints.offer(with.toInt(), RR->node->now(), atAddr.rawIpData(), addrlen, port);"""))
+    for send, kind in [
+        ("RR->node->putPacket(tPtr, RR->node->lowBandwidthModeEnabled() ? localSocket : -1, atAddress, outp.data(), outp.size())", "Hello"),
+        ("RR->node->putPacket(tPtr, localSocket, atAddress, outp.data(), outp.size())", "Echo"),
+        ("path->send(RR, tPtr, outp->data(), outp->size(), now)", "Push"),
+    ]:
+        fields = ("outp->packetId(), HintTrace::Push, path->address().isV4(), hops ? HintTrace::Relay : HintTrace::Direct"
+                  if kind == "Push" else f"outp.packetId(), HintTrace::{kind}, atAddress.isV4(), HintTrace::Direct")
+        receipt = "\n\t\tRR->sw->flClashHints.helloSubmitted = wireOK;" if kind == "Hello" else ""
+        edit(zerotier, "node/Peer.cpp", (send + ";", f"const bool wireOK = {send};{receipt}\n"
+            f"\t\tRR->sw->flClashHints.note(address().toInt(), now, {fields}, wireOK ? 1 : 2);"))
+    edit(zerotier, "node/Peer.cpp", (
+        "RR->sw->flClashHints.received(address().toInt(), hops);",
+        """RR->sw->flClashHints.received(address().toInt(), hops);
+    if (!RR->sw->flClashHints.windows.empty()) {
+        const unsigned kind = verb == Packet::VERB_FRAME || verb == Packet::VERB_EXT_FRAME ? HintTrace::Frame :
+            verb == Packet::VERB_MULTICAST_FRAME ? HintTrace::Multicast :
+            verb == Packet::VERB_HELLO ? HintTrace::Hello : verb == Packet::VERB_ECHO ? HintTrace::Echo :
+            verb == Packet::VERB_PUSH_DIRECT_PATHS ? HintTrace::Push :
+            verb == Packet::VERB_OK ? ((inReVerb == Packet::VERB_HELLO || inReVerb == Packet::VERB_ECHO) ?
+                HintTrace::HandshakeAck : HintTrace::Ack) : HintTrace::Control;
+        RR->sw->flClashHints.note(address().toInt(), now, packetId, kind, path->address().isV4(),
+            hops ? HintTrace::Relay : HintTrace::Direct, 0);
+    }"""))
+    before = {
+        "delete selectedQueueToDropFrom->q.front();":
+            "flClashHints.dropped(selectedQueueToDropFrom->q.front()->packet.packetId());",
+        "_txQueue.pop_front();": "flClashHints.dropped(_txQueue.front().packet.packetId());",
+        "_txQueue.push_back(TXQueueEntry(dest,": "flClashHints.queued(packet.packetId());",
+        "if (! (viaPath = peer->getAppropriatePath(now, true, flowId))) {": "hintRoute = HintTrace::Expired;",
+        "_sendViaSpecificPath(tPtr, peer, viaPath, userSpecifiedMtu, now, packet, encrypt, flowId);":
+            "flClashHints.route(packet.packetId(), hintRoute);",
+        "packet.setFragmented(chunkSize < packet.size());": "const auto hintPacket = packet.packetId(); const auto hintVerb = packet.verb();",
+    }
+    after = {
+        "if (! selectedQueue) {": "flClashHints.dropped(packet.packetId());",
+        "Packet outp(toZT, RR->identity.address(), Packet::VERB_FRAME);":
+            "if (flClashHints.armed) flClashHints.capture(toZT.toInt(), outp.packetId());",
+        "else if ((now - txi->creationTime) > ZT_TRANSMIT_QUEUE_TIMEOUT) {":
+            "flClashHints.dropped(txi->packet.packetId());",
+        "viaPath = peer->getAppropriatePath(now, false, flowId);":
+            "uint64_t rootID = 0; unsigned hintRoute = viaPath ? HintTrace::Direct : HintTrace::Relay;",
+    }
+    edit(zerotier, "node/Switch.cpp",
+         *((key, code + "\n\t" + key) for key, code in before.items()),
+         *((key, key + "\n\t" + code) for key, code in after.items()),
+         *((prefix + "q->q.pop_front();\t// drop",
+            prefix + "flClashHints.dropped(q->q.front()->packet.packetId());" + prefix + "q->q.pop_front();\t// drop")
+           for prefix in ("\n\t\t", "\n\t\t\t")), (
+             "if (viaPath->send(RR, tPtr, packet.data(), chunkSize, now)) {",
+             "const bool submitted = viaPath->send(RR, tPtr, packet.data(), chunkSize, now);\n"
+             "    if (!flClashHints.windows.empty()) flClashHints.note(peer->address().toInt(), now, packet.packetId(), "
+             "flClashHints.tracking(hintPacket) ? HintTrace::Solicitation : "
+             "hintVerb == Packet::VERB_MULTICAST_FRAME ? HintTrace::Multicast : "
+             "(hintVerb == Packet::VERB_FRAME || hintVerb == Packet::VERB_EXT_FRAME) ? HintTrace::Frame : HintTrace::Control, "
+             "viaPath->address().isV4(), route, submitted ? 1 : 2, upstream);\n"
+             "\tflClashHints.sent(hintPacket, submitted);\n\tif (submitted) {",
+         ))
+
+    call = "_sendViaSpecificPath(tPtr, peer, viaPath, userSpecifiedMtu, now, packet, encrypt, flowId"
+    edit(zerotier, "node/Switch.cpp", (call + ");", call + ", hintRoute, rootID);"))
+
+
 def serialize_zerotier_frames(zerotier):
-    # Record the receive path only after the SDK authenticated a peer packet. This
-    # value is process-local, never serialized or consulted during selection.
+    trace_neighbor_hints(zerotier)
+    # Keep probe identity inside the SDK. Recheck the selected path under
+    # the peer lock before expiring it, leaving other paths in scope intact.
     edit(zerotier, "node/Peer.hpp", (
         "#include <list>", "#include <atomic>\n#include <list>",
     ), (
         "\t~Peer()\n",
-        "\tstd::atomic<int64_t> flClashLastRx{0}; // negative for relayed packets\n\t~Peer()\n",
+        "\tstd::atomic<int64_t> flClashLastRx{0}; // negative for relayed packets\n"
+        """    int64_t flClashProbeTime = 0;
+    SharedPtr<Path> flClashProbePath;
+    bool flClashVerified(const InetAddress& endpoint, int64_t now) {
+        Mutex::Lock lock(_paths_m);
+        for (unsigned i=0; i<ZT_MAX_PEER_NETWORK_PATHS && _paths[i].p; ++i)
+            if (_paths[i].lr == now && _paths[i].p->address() == endpoint) return true;
+        return false;
+    }
+    bool flClashCheckPath(const SharedPtr<Path>& path, int64_t since, int64_t now, bool stale)
+    {
+        Mutex::Lock lock(_paths_m);
+        const bool match = stale && flClashProbeTime == since && flClashProbePath == path;
+        flClashProbeTime = now;
+        flClashProbePath = path;
+        if (!match || now <= since || path->lastIn() >= since || _lastReceive >= since)
+            return false;
+        for (unsigned int i = 0; i < ZT_MAX_PEER_NETWORK_PATHS && _paths[i].p; ++i) {
+            if (_paths[i].p == path && _paths[i].lr < since) {
+                _paths[i].lr = 0;
+                return true;
+            }
+        }
+        return false;
+    }
+""" + "\t~Peer()\n",
     ))
     edit(zerotier, "node/Peer.cpp", (
         "\t_lastReceive = now;\n",
@@ -1012,13 +1129,13 @@ def add_lan_diagnostics(app, zerotier):
         "\t\t\t\twhile (p != pathsToPush.end()) {\n\t\t\t\t\tconst auto firstCandidate = p;\n",
     ), (
         "\t\t\t\t\t\tMetrics::pkt_push_direct_paths_out++;\n"
-        "\t\t\t\t\t\tpath->send(RR, tPtr, outp->data(), outp->size(), now);",
+        "\t\t\t\t\t\tconst bool wireOK = path->send(RR, tPtr, outp->data(), outp->size(), now);",
         "\t\t\t\t\t\tMetrics::pkt_push_direct_paths_out++;\n"
-        "\t\t\t\t\t\tconst bool sent = path->send(RR, tPtr, outp->data(), outp->size(), now);\n"
+        "\t\t\t\t\t\tconst bool wireOK = path->send(RR, tPtr, outp->data(), outp->size(), now);\n"
         "\t\t\t\t\t\tconst auto packetId = static_cast<unsigned long long>(outp->packetId());\n"
         "\t\t\t\t\t\tchar via[64];\n"
         '\t\t\t\t\t\tzt_log_lan_diagnostics("announce peer=%010llx packet=%016llx sent=%d via=%s count=%u",\n'
-        "\t\t\t\t\t\t\tstatic_cast<unsigned long long>(_id.address().toInt()), packetId, sent,\n"
+        "\t\t\t\t\t\t\tstatic_cast<unsigned long long>(_id.address().toInt()), packetId, wireOK,\n"
         "\t\t\t\t\t\t\tpath->address().toString(via), count);\n"
         "\t\t\t\t\t\tfor (auto candidate = firstCandidate; candidate != p; ++candidate) {\n"
         "\t\t\t\t\t\t\tif (candidate->ss_family != AF_INET && candidate->ss_family != AF_INET6) continue;\n"

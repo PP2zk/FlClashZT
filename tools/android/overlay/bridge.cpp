@@ -300,6 +300,27 @@ void zt_subscribe(ZtBridge *bridge, uint64_t network, uint64_t mac, uint32_t adi
     }
 }
 
+extern "C" unsigned zt_sdk_recovery(ZT_Node *, ZtRecovery *);
+extern "C" void zt_sdk_watch(ZT_Node *, uint64_t, uint64_t, unsigned, int64_t);
+extern "C" int zt_sdk_public(ZT_Node *, uint64_t, uint64_t, int64_t, const uint8_t *, unsigned, uint16_t, int);
+
+unsigned zt_read_recovery(ZtBridge *b, ZtRecovery *out) { return zt_sdk_recovery(b->node, out); }
+void zt_watch_peer(ZtBridge *b, uint64_t network, uint64_t mac, unsigned trace, int64_t now) {
+    zt_sdk_watch(b->node, network, mac, trace, now);
+}
+extern "C" uint16_t zt_sdk_offer(ZT_Node *, uint64_t, uint64_t, unsigned, int64_t, int, uint8_t *);
+uint16_t zt_offer(ZtBridge *b, uint64_t network, uint64_t mac, unsigned trace,
+                  int64_t now, int v6, uint8_t *ip) {
+    return zt_sdk_offer(b->node, network, mac, trace, now, v6, ip);
+}
+int zt_public_endpoint(ZtBridge *b, uint64_t network, uint64_t mac, int64_t now,
+                       const uint8_t *ip, unsigned length, uint16_t port, int probe) {
+    const auto it = b->networks.find(network);
+    if (it == b->networks.end() || it->second.status != ZT_NETWORK_STATUS_OK ||
+        (length == 4 ? b->fd4 : b->fd6) < 0) return 0;
+    return zt_sdk_public(b->node, network, mac, now, ip, length, port, probe);
+}
+
 void zt_tick(ZtBridge *bridge, int64_t now) {
     ZT_Node_processBackgroundTasks(bridge->node, nullptr, now, &bridge->deadline);
 }
@@ -332,6 +353,19 @@ void zt_send_frame(ZtBridge *bridge, int64_t now, uint64_t network, uint64_t tar
     if (entry == bridge->networks.end() || entry->second.status != ZT_NETWORK_STATUS_OK) return;
     ZT_Node_processVirtualNetworkFrame(bridge->node, nullptr, now, network,
         entry->second.mac, target, type, 0, data, length, &bridge->deadline);
+}
+
+extern "C" unsigned zt_sdk_hint(ZT_Node *, uint64_t network, uint64_t mac, uint64_t token, int arm);
+
+unsigned zt_hint_state(ZtBridge *b, uint64_t network, uint64_t mac, uint64_t token) {
+    return zt_sdk_hint(b->node, network, mac, token, 0);
+}
+
+void zt_send_hint(ZtBridge *b, int64_t now, uint64_t network, uint64_t mac, unsigned type,
+                  const void *data, size_t length, uint64_t token) {
+    zt_sdk_hint(b->node, network, mac, token, 1);
+    zt_send_frame(b, now, network, mac, type, data, length);
+    zt_sdk_hint(b->node, network, mac, token, -1);
 }
 
 int zt_pop_frame(ZtBridge *bridge, uint64_t *network, uint64_t *source, unsigned *type, void *data, size_t capacity) {
@@ -392,6 +426,11 @@ int zt_network_config(ZtBridge *bridge, uint64_t network, ZtIP *assigned, int *a
         if (addr.bits > 0) routes[count++] = {addr, {}};
     }
     return count;
+}
+
+extern "C" int64_t zt_peer_rx(ZT_Node *, uint64_t, uint64_t);
+int64_t zt_peer_last_rx(ZtBridge *bridge, uint64_t network, uint64_t mac) {
+    return zt_peer_rx(bridge->node, network, mac);
 }
 
 extern "C" int zt_check_peer(ZT_Node *, uint64_t, uint64_t, int64_t, int64_t, int);

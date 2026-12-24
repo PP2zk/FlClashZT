@@ -104,6 +104,147 @@ Future<void> main() async {
     final dir = await Directory('${home.path}/embedded-zerotier').create();
     final incident = File('${dir.path}/direct-health.json');
     final now = DateTime.now().millisecondsSinceEpoch;
+    final journal = File('${dir.path}/path-history.json');
+    await journal.writeAsString(
+      jsonEncode([
+        {
+          'timestampMs': now - 70,
+          'event': 'path_retired',
+          'trace': 7,
+          'path': 'DIRECT',
+          'peerActivity': true,
+          'address': marker,
+        },
+        {
+          'timestampMs': now - 60,
+          'event': 'target_traffic',
+          'trace': 7,
+          'path': marker,
+        },
+        for (final event in [
+          'peer_unmapped',
+          'neighbor_hint',
+          'neighbor_confirmed',
+          'neighbor_missing',
+          'neighbor_noncanonical',
+          'sdk_peer_missing',
+          'target_heard',
+        ])
+          {'timestampMs': now - 50, 'event': event, 'trace': 7, 'mac': marker},
+        {
+          'timestampMs': now - 20,
+          'event': 'hint_state',
+          'trace': 7,
+          'hint': {
+            'attempt': 2,
+            'identityReady': true,
+            'upstreamPath': false,
+            'route': 'RELAY',
+            'tx': 'submitted',
+            'firstPeerRx': 'DIRECT',
+            'token': marker,
+            'address': marker,
+          },
+        },
+        {
+          'timestampMs': now - 12,
+          'event': 'wire',
+          'trace': 7,
+          'path': 'RELAY',
+          'wire': {
+            'kind': 'solicitation',
+            'result': 'submitted',
+            'family': 6,
+            'slot': 1,
+            'tag': '0123456789ab',
+            'peer': marker,
+            'packet': marker,
+          },
+        },
+        {
+          'timestampMs': now - 11,
+          'event': 'wire',
+          'trace': 7,
+          'wire': {
+            'kind': 'control',
+            'result': 'received',
+            'family': 4,
+            'tag': marker,
+            'slot': 400,
+            'address': marker,
+          },
+        },
+        {
+          'timestampMs': now - 10,
+          'event': 'public_verified',
+          'trace': 7,
+          'probe': {
+            'source': 'direct',
+            'family': 6,
+            'result': 'verified',
+            'generation': 3,
+            'offer': 'same',
+            'history': 'different',
+            'ip': marker,
+          },
+        },
+        {
+          'timestampMs': now - 10,
+          'event': 'public_skipped',
+          'trace': 7,
+          'probe': {
+            'source': 'history',
+            'family': 4,
+            'result': 'lookup',
+            'generation': marker,
+            'offer': marker,
+            'history': marker,
+          },
+        },
+        {
+          'timestampMs': now - 10,
+          'event': 'neighbor_hint',
+          'trace': 7,
+          'hint': {
+            'attempt': 3,
+            'identityReady': marker,
+            'route': marker,
+            'tx': marker,
+            'firstPeerRx': marker,
+          },
+        },
+        {'timestampMs': now - 86400000, 'event': 'node_started'},
+        {'timestampMs': now, 'event': marker},
+      ]),
+    );
+    for (final current in [null, status]) {
+      final payload = utf8.decode(
+        await ZeroTierStatus.exportDiagnostics(home.path, 42, current),
+      );
+      final paths = jsonDecode(payload)['pathEvents'];
+      check(
+        paths.length == 15 &&
+            paths[12]['probe']['offer'] == 'same' &&
+            paths[12]['probe']['generation'] == 3 &&
+            paths[12]['probe']['history'] == 'different' &&
+            paths[13]['probe'].length == 3 &&
+            paths[10]['wire']['slot'] == 1 &&
+            paths[10]['wire']['tag'] == '0123456789ab' &&
+            paths[11]['wire'].length == 3 &&
+            paths[9]['hint']['route'] == 'RELAY' &&
+            paths[9]['hint']['tx'] == 'submitted' &&
+            paths[9]['hint']['firstPeerRx'] == 'DIRECT' &&
+            paths[9]['hint']['upstreamPath'] == false &&
+            paths.last['hint'].length == 1 &&
+            paths.first['trace'] == paths.last['trace'] &&
+            paths.first['path'] == 'DIRECT' &&
+            paths.first['peerActivity'] &&
+            !payload.contains(marker) &&
+            !payload.contains('timestampMs'),
+        'recovery journal',
+      );
+    }
+    await journal.writeAsString('broken');
     await incident.writeAsString(
       jsonEncode([
         {

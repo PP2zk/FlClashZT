@@ -29,7 +29,6 @@ func StartCombined(fd int, stack, address, dns, snapshot string, protect func(in
 		Networks           json.RawMessage `json:"networks"`
 		TunRoutes          []netip.Prefix  `json:"tunRoutes"`
 		BaseRoutes         []netip.Prefix  `json:"baseRoutes"`
-		TunIPv6            bool            `json:"tunIPv6"`
 		PublicIPv6         bool            `json:"publicIPv6"`
 		ProxyAccessControl bool            `json:"proxyAccessControl"`
 	}
@@ -46,12 +45,6 @@ func StartCombined(fd int, stack, address, dns, snapshot string, protect func(in
 		_ = unix.Close(fd)
 		log.Errorln("Invalid ZeroTier network configuration: %v", err)
 		return nil, nil
-	}
-	// System and Mixed bind TCP listeners to both configured addresses.
-	// The virtual IPv6 address may appear later on a replacement TUN.
-	if !settings.TunIPv6 && !settings.PublicIPv6 && (strings.EqualFold(stack, "system") || strings.EqualFold(stack, "mixed")) {
-		log.Warnln("TUN: %s requires a local IPv6 listener, using Mips for this dual-stack session", stack)
-		stack = "mips"
 	}
 	if len(networks) == 0 && settings.PublicIPv6 {
 		return Start(fd, stack, address, dns, snapshot, apps), nil

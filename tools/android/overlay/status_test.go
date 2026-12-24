@@ -44,7 +44,7 @@ func TestPeerAddressHistory(t *testing.T) {
 	ip := netip.MustParseAddr("192.0.2.2")
 	entry := neighbor{0xeedc89ba2310, now.Add(time.Minute)}
 	h := make(addressHistory)
-	h.remember(1, ip, entry)
+	h.remember(1, ip, historicalNeighbor{neighbor: entry})
 	neighbors := map[netip.Addr]neighbor{ip: entry}
 	read := func(at time.Time, network uint64, id uint64) ([]netip.Addr, []netip.Addr) {
 		live, past := make(peerAddresses), make(peerAddresses)
@@ -67,7 +67,7 @@ func TestPeerAddressHistory(t *testing.T) {
 		t.Fatal("clearing forwarding table lost history")
 	}
 	entry.mac ^= 1
-	h.remember(1, ip, entry)
+	h.remember(1, ip, historicalNeighbor{neighbor: entry})
 	if _, old := read(entry.expires, 1, peer); len(old) != 0 {
 		t.Fatal("old owner still shown")
 	}
@@ -211,5 +211,73 @@ func TestStatusFeedIdleResume(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(dir, "status.json")); !errors.Is(err, os.ErrNotExist) {
 			t.Fatal("stale snapshot")
 		}
+	}
+}
+
+func TestRecoveryJournalRestart(t *testing.T) {
+	home := t.TempDir()
+	dir := filepath.Join(home, "embedded-zerotier")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	j := openPathJournal(home)
+	j.add("node_started", 0, 0)
+	d := destination{111, netip.MustParseAddr("192.0.2.1")}
+	w := pathWatch{journal: j}
+	for sec := 0; sec <= 6; sec++ {
+		now := time.Unix(1000+int64(sec), 0)
+		w.sent(now, d)
+		w.check(now, func(_ destination, _ time.Time, stale bool) inspection {
+			if stale {
+				return anyHeard | pathRetired
+			}
+			return anyHeard | pathProbed | viaDirect
+		})
+	}
+	w.received(time.Unix(1007, 0), d, func() inspection { return viaRelay })
+	j.close()
+	j = openPathJournal(home)
+	j.add("node_started", 0, 0)
+	if len(j.rows) != 5 || j.rows[1].Path != "DIRECT" || j.rows[2].Event != "path_retired" || j.rows[3].Event != "target_traffic" || j.rows[3].Path != "RELAY" || j.rows[1].Trace == 0 || j.rows[1].Trace != j.rows[3].Trace || j.nextID() == j.rows[1].Trace {
+		t.Fatal(j.rows)
+	}
+	for i := 0; i < 120; i++ {
+		j.add("path_probed", j.nextID(), 0)
+	}
+	j.close()
+	j = openPathJournal(home)
+	defer j.close()
+	if len(j.rows) != pathLimit {
+		t.Fatal(len(j.rows))
+	}
+	j.rows[0].Timestamp = 1
+	j.add("node_reopened", 0, 0)
+	if j.rows[0].Timestamp == 1 || j.rows[pathLimit-1].Event != "node_reopened" {
+		t.Fatal("expiry or flush")
+	}
+}
+
+func TestPassiveObservationAndFailedInspection(t *testing.T) {
+	j := openPathJournal(t.TempDir())
+	defer j.close()
+	w := pathWatch{journal: j}
+	d := destination{1, netip.MustParseAddr("192.0.2.3")}
+	now := time.Unix(1000, 0)
+	w.received(now, d, func() inspection { return viaDirect })
+	w.received(now.Add(time.Millisecond), d, func() inspection { t.Fatal("polled twice"); return 0 })
+	w.received(now.Add(time.Second), d, func() inspection { return viaDirect })
+	w.received(now.Add(2*time.Second), d, func() inspection { return viaRelay })
+	if len(j.rows) != 2 || j.rows[0].Event != "path_observed" || j.rows[1].Path != "RELAY" || j.rows[0].Trace != j.rows[1].Trace {
+		t.Fatal(j.rows)
+	}
+	for i := 3; i < 65; i++ {
+		at := now.Add(time.Duration(i) * time.Second)
+		w.sent(at, d)
+		if w.check(at, func(destination, time.Time, bool) inspection { return inspectFailed }) {
+			t.Fatal("inspection error triggered restart")
+		}
+	}
+	if len(j.rows) < 3 || j.rows[2].Event != "inspection_failed" || j.rows[2].Trace != j.rows[0].Trace {
+		t.Fatal(j.rows)
 	}
 }

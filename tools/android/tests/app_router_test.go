@@ -100,6 +100,42 @@ func TestAndroidTCP(t *testing.T) {
 	}
 }
 
+func TestAndroidStableTunIPv6(t *testing.T) {
+	useMapper(t)
+	m := request("[2001:db8::1]:443")
+	k := udpTuple{m.Source.AddrPort(), m.Destination.AddrPort()}
+	var calls atomic.Int32
+	r := NewAppRouter(true, false, func(net.Addr, net.Addr) Ownership {
+		return Ownership{42, true, true}
+	}, func(context.Context, *DirectDNS, uint64, string, string, uint16) (net.Conn, error) {
+		calls.Add(1)
+		return nil, syscall.ECONNREFUSED
+	})
+	defer r.Close()
+	for _, available := range []bool{false, true, false} {
+		r.SetUnderlay(1, "same", false, available)
+		before := calls.Load()
+		ok, err := r.tcp(nil, m)
+		if !ok || err == nil || (calls.Load() > before) != available {
+			t.Fatal("unexpected TCP handoff", available, err)
+		}
+		if !available {
+			r.dispatch(r.state.Load(), k, appPacket{meta: m, data: buf.As([]byte{1}), normal: func() {
+				t.Fatal("IPv6 escaped to proxy")
+			}}, 42, true, nil)
+			if len(r.flows) != 0 {
+				t.Fatal("started direct UDP without physical IPv6")
+			}
+		}
+	}
+	proxy := NewAppRouter(false, true, nil, nil)
+	defer proxy.Close()
+	proxy.SetUnderlay(1, "same", false, false)
+	if handled, err := proxy.tcp(nil, m); handled || err != nil {
+		t.Fatal("proxy IPv6 must work over IPv4", err)
+	}
+}
+
 type reply struct {
 	addr string
 	size int
@@ -111,6 +147,36 @@ func (w responder) WritePacket(b *buf.Buffer, a M.Socksaddr) error {
 	w <- reply{a.String(), b.Len()}
 	return nil
 }
+func TestAndroidStableTunDirectUDP6(t *testing.T) {
+	useMapper(t)
+	r := NewAppRouter(true, false, func(net.Addr, net.Addr) Ownership {
+		return Ownership{42, true, true}
+	}, func(_ context.Context, _ *DirectDNS, handle uint64, proto, host string, _ uint16) (net.Conn, error) {
+		if handle != 2 || proto != "udp" || host != "2001:db8::1" {
+			t.Error("unexpected direct destination", handle, proto, host)
+		}
+		a, b := net.Pipe()
+		go func() { defer b.Close(); io.Copy(b, b) }()
+		return a, nil
+	})
+	defer r.Close()
+	r.SetUnderlay(1, "", false, false)
+	r.SetUnderlay(2, "", false, true)
+	h := ListenerHandler{apps: r}
+	dst := "[2001:db8::1]:443"
+	m := request(dst)
+	w := make(responder, 1)
+	h.NewPacket(context.Background(), m.Source.AddrPort(), buf.As([]byte{1}), m, func(network.PacketConn) network.PacketWriter { return w })
+	select {
+	case got := <-w:
+		if got != (reply{dst, 1}) {
+			t.Fatal(got)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("IPv6 direct UDP unavailable after handover")
+	}
+}
+
 func TestAndroidUDP(t *testing.T) {
 	useMapper(t)
 	var uid atomic.Int32
@@ -633,7 +699,7 @@ func TestAndroidHandoverBeforeRelay(t *testing.T) {
 					}
 					return nil, ctx.Err()
 				}
-				if handle != 2 || !d.PreferIPv4.Load() {
+				if handle != 2 || !d.NoInternetV6.Load() {
 					t.Fatal("wrong link")
 				}
 				a, b := net.Pipe()
@@ -664,7 +730,7 @@ func TestAndroidLinkOrderAndHealth(t *testing.T) {
 	}
 	r.SetAccess(true)
 	s := r.state.Load()
-	if before.ctx.Err() == nil || !s.dns.PreferIPv4.Load() {
+	if before.ctx.Err() == nil || !s.dns.NoInternetV6.Load() {
 		t.Fatal("route change ignored")
 	}
 	v6, v4 := netip.MustParseAddr("2001:db8::8"), netip.MustParseAddr("192.0.2.8")

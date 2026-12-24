@@ -29,16 +29,11 @@ import (
 	"github.com/metacubex/mihomo/log"
 )
 
-const (
-	arpType      = 0x0806
-	ipv4Type     = 0x0800
-	ipv6Type     = 0x86dd
-	broadcastMAC = 0xffffffffffff
-)
-
 type node struct {
-	watch       pathWatch
-	history     addressHistory
+	publicRecovery
+	wireEvents  [32]C.ZtRecovery
+	inbound     netip.AddrPort
+	inboundAt   int64
 	core        *C.ZtBridge
 	sockets     []*net.UDPConn
 	ports       udpPorts
@@ -48,16 +43,6 @@ type node struct {
 	frameBuffer [10000]byte
 }
 
-type link struct {
-	addresses []netip.Prefix
-	routes    []route
-	mac       uint64
-	mtu       int
-	ready     bool
-	neighbors map[netip.Addr]neighbor
-	waiting   neighborQueue
-}
-
 type tunAddresses struct{ ipv4, ipv6 netip.Addr }
 
 func (r tunAddresses) address(v4 bool) netip.Addr {
@@ -65,10 +50,6 @@ func (r tunAddresses) address(v4 bool) netip.Addr {
 		return r.ipv4
 	}
 	return r.ipv6
-}
-
-func (l *link) owns(addr netip.Addr) bool {
-	return slices.ContainsFunc(l.addresses, func(p netip.Prefix) bool { return p.Addr() == addr })
 }
 
 func bindNetwork(sockets []*net.UDPConn, handle uint64) error {
@@ -92,22 +73,87 @@ func bindNetwork(sockets []*net.UDPConn, handle uint64) error {
 	return nil
 }
 
+func (n *node) endpoint(d destination, mac uint64, a netip.AddrPort, at int64, probe int) probeResult {
+	ip := a.Addr().AsSlice()
+	return probeResult(C.zt_public_endpoint(n.core, C.uint64_t(d.network), C.uint64_t(mac), C.int64_t(at), (*C.uint8_t)(&ip[0]), C.uint(len(ip)), C.uint16_t(a.Port()), C.int(probe)))
+}
+
+func (n *node) offer(network, mac uint64, trace uint32, now time.Time, family int) netip.AddrPort {
+	var ip [16]byte
+	port := C.zt_offer(n.core, C.uint64_t(network), C.uint64_t(mac), C.uint(trace), clock(now), C.int(family), (*C.uint8_t)(&ip[0]))
+	if port == 0 {
+		return netip.AddrPort{}
+	}
+	addr, _ := netip.AddrFromSlice(ip[:4+family*12])
+	return netip.AddrPortFrom(addr, uint16(port))
+}
+
+func (n *node) collectRecovery() {
+	if len(n.tracking) == 0 {
+		return
+	}
+	count := C.zt_read_recovery(n.core, &n.wireEvents[0])
+	for _, e := range n.wireEvents[:count] {
+		n.watch.journal.wire(int64(e.at), uint32(e.trace), uint64(e.packet), int(e.kind), int(e.family), int(e.route), int(e.upstream), int(e.result))
+	}
+}
+
+func (n *node) recoverPeer(now time.Time, d destination, l *link, known uint64) {
+	n.publicRecovery.recoverPeer(now, d, l, known, func(mac uint64, trace uint32) {
+		C.zt_watch_peer(n.core, C.uint64_t(d.network), C.uint64_t(mac), C.uint(trace), clock(now))
+	}, func(mac uint64, a netip.AddrPort) probeResult { return n.endpoint(d, mac, a, now.UnixMilli(), 1) })
+}
+
+func (n *node) observed(now time.Time, d destination, mac uint64) {
+	verified := func() bool { return n.endpoint(d, mac, n.inbound, n.inboundAt, 0) == probeSent }
+	if old := n.tracking[d]; old != 0 {
+		if p, active := n.watch.pending[d]; active && n.public != nil && old == mac && publicAddress(n.inbound) && verified() {
+			i := 0
+			if n.inbound.Addr().Is6() {
+				i = 1
+			}
+			var hist netip.AddrPort
+			if r := n.public.paths[d]; r.MAC == mac && r.fresh(now, i) {
+				hist = r.Endpoints[i]
+			}
+			n.recordProbe(p.trace, i, "direct", "verified", n.inbound, hist, n.offer(d.network, mac, p.trace, now, i))
+		}
+		C.zt_watch_peer(n.core, C.uint64_t(d.network), C.uint64_t(old), 0, clock(now))
+		delete(n.tracking, d)
+	}
+	if n.public != nil && n.inbound.IsValid() {
+		n.public.remember(now, d, n.networks[d.network], mac, n.inbound, verified)
+	}
+	n.complete(now, d, mac, func() inspection {
+		rx := int64(C.zt_peer_last_rx(n.core, C.uint64_t(d.network), C.uint64_t(mac)))
+		path, _ := receivedPath(now.UnixMilli(), rx, 0)
+		switch path {
+		case "DIRECT":
+			return viaDirect
+		case "RELAY":
+			return viaRelay
+		}
+		return 0
+	})
+}
+
 func (n *node) stalled(now time.Time) bool {
-	return n.watch.check(now, func(d destination, probe time.Time, stale bool) (bool, bool) {
+	return n.watch.check(now, func(d destination, since time.Time, stale bool) inspection {
 		l := n.networks[d.network]
 		if l == nil || !l.ready {
-			return true, true
-		}
-		since := probe
-		if since.IsZero() {
-			since = n.watch.pending[d].start
+			return inspectFailed
 		}
 		var retire C.int
 		if stale {
 			retire = 1
 		}
-		result := C.zt_check_paths(n.core, C.uint64_t(d.network), C.uint64_t(l.neighbors[d.hop].mac), clock(now), clock(since), retire)
-		return result&1 != 0, result&2 != 0
+		result := l.inspect(now, d.hop, func(mac uint64) inspection {
+			return inspection(C.zt_check_paths(n.core, C.uint64_t(d.network), C.uint64_t(mac), clock(now), clock(since), retire))
+		})
+		if result&(targetHeard|inspectFailed|missingNeighbor|invalidNeighbor) == 0 {
+			n.recoverPeer(now, d, l, l.neighbors[d.hop].mac)
+		}
+		return result
 	})
 }
 
@@ -177,6 +223,7 @@ func (s nodeSockets) start(home string, paths knownPaths, networks []networkConf
 	}
 	path := C.CString(state)
 	defer C.free(unsafe.Pointer(path))
+	n.offers = n.offer
 	n.core = C.zt_open(path, C.int(s.fd4), C.int(s.fd6), clock(time.Now()), paths.ptr)
 	if n.core == nil {
 		n.closeSockets()
@@ -213,7 +260,15 @@ func (n *node) recheckPaths(now time.Time) {
 	}
 }
 
-func (n *node) refreshPaths()      { C.zt_refresh_paths(n.core) }
+func (n *node) refreshPaths() {
+	C.zt_refresh_paths(n.core)
+	for d, mac := range n.tracking {
+		if _, ok := n.watch.pending[d]; !ok {
+			C.zt_watch_peer(n.core, C.uint64_t(d.network), C.uint64_t(mac), 0, 0)
+			delete(n.tracking, d)
+		}
+	}
+}
 func (n *node) closeCore()         { C.zt_close(n.core) }
 func (n *node) tick(now time.Time) { C.zt_tick(n.core, clock(now)) }
 func (n *node) deadline() int64    { return int64(C.zt_deadline(n.core)) }
@@ -242,6 +297,7 @@ func (n *node) setLocalAddresses(addresses []netip.Prefix) {
 func clock(now time.Time) C.int64_t { return C.int64_t(now.UnixMilli()) }
 
 func (n *node) wire(now time.Time, pkt datagram) {
+	n.inbound, n.inboundAt = pkt.peer, now.UnixMilli()
 	peer := pkt.peer.Addr()
 	scope := 0
 	if zone := peer.Zone(); zone != "" {
@@ -341,6 +397,11 @@ func (n *node) configure() bool {
 				delete(n.watch.pending, d)
 			}
 		}
+		for d := range n.watch.observations {
+			if d.network == id {
+				delete(n.watch.observations, d)
+			}
+		}
 		clear(current.neighbors)
 		clear(current.waiting)
 		log.Infoln("ZeroTier network %016x: addresses %v, %d routes", id, addresses, len(routes))
@@ -354,19 +415,6 @@ func (n *node) managedRoutes(id uint64) ([]route, bool) {
 
 func (n *node) send(now time.Time, network, mac uint64, kind C.uint, packet []byte) {
 	C.zt_send_frame(n.core, clock(now), C.uint64_t(network), C.uint64_t(mac), kind, unsafe.Pointer(&packet[0]), C.size_t(len(packet)))
-}
-
-func (l *link) arp(localIP netip.Addr, targetMAC uint64, targetIP netip.Addr, opcode uint16) []byte {
-	packet := make([]byte, 28)
-	copy(packet, []byte{0, 1, 8, 0, 6, 4})
-	binary.BigEndian.PutUint16(packet[6:], opcode)
-	selfMAC := binary.BigEndian.AppendUint64(nil, l.mac)
-	otherMAC := binary.BigEndian.AppendUint64(nil, targetMAC)
-	copy(packet[8:14], selfMAC[2:])
-	copy(packet[14:18], localIP.AsSlice())
-	copy(packet[18:24], otherMAC[2:])
-	copy(packet[24:28], targetIP.AsSlice())
-	return packet
 }
 
 func ethertype(addr netip.Addr) C.uint {
@@ -408,27 +456,41 @@ func (n *node) retryNeighbors(now time.Time) {
 	}
 }
 
+func (n *node) hintState(id, mac, token uint64) hintState {
+	return hintState(C.zt_hint_state(n.core, C.uint64_t(id), C.uint64_t(mac), C.uint64_t(token)))
+}
+
 func (n *node) resolve(now time.Time, id uint64, l *link, local, hop netip.Addr) {
+	kind := C.uint(ipv6Type)
 	if hop.Is4() {
-		n.send(now, id, broadcastMAC, arpType, l.arp(local, 0, hop, 1))
-	} else {
-		group, mac := solicitedNode(hop)
-		n.send(now, id, mac, ipv6Type, neighborMessage(neighborSolicitation, local, group, hop, l.mac))
+		kind = arpType
 	}
+	n.recoverPeer(now, destination{id, hop}, l, 0)
+	l.resolve(now, id, n.history, local, hop, hintIO{
+		send: func(mac uint64, data []byte, token uint64) {
+			if token == 0 {
+				n.send(now, id, mac, kind, data)
+				return
+			}
+			C.zt_send_hint(n.core, clock(now), C.uint64_t(id), C.uint64_t(mac), kind, unsafe.Pointer(&data[0]), C.size_t(len(data)), C.uint64_t(token))
+		},
+		read: func(mac, token uint64) hintState { return n.hintState(id, mac, token) },
+		note: func(event string, r hintRetry) { n.watch.hint(destination{id, hop}, event, r) },
+	})
 }
 
 func (n *node) learn(now time.Time, id uint64, l *link, peer netip.Addr, source uint64) {
-	if waiting, exists := l.waiting[peer]; exists {
-		delete(n.watch.pending, destination{id, peer})
-		delete(l.waiting, peer)
-		if now.Sub(waiting.requested) < neighborLifetime {
-			if len(l.neighbors) >= 256 {
-				clear(l.neighbors)
-			}
-			l.neighbors[peer] = neighbor{source, now.Add(time.Minute)}
-			n.history.remember(id, peer, l.neighbors[peer])
-			n.send(now, id, source, ethertype(peer), waiting.packet)
+	old := n.history[id][peer]
+	if packet := l.confirm(now, id, n.history, peer, source); packet != nil {
+		d := destination{id, peer}
+		if n.public != nil {
+			n.public.invalidate(d, source)
 		}
+		if old.retry.token != 0 && old.retry.observe(now, n.hintState(id, old.mac, old.retry.token)) {
+			n.watch.hint(d, "hint_state", old.retry)
+		}
+		n.watch.confirmed(d, now)
+		n.send(now, id, source, ethertype(peer), packet)
 	}
 }
 
@@ -488,6 +550,8 @@ func (n *node) receiveNeighbor(now time.Time, id uint64, l *link, packet []byte,
 }
 
 func (n *node) drain(now time.Time, tun tunAddresses, networks []networkConfig, write func([]byte)) {
+	n.collectRecovery()
+	defer func() { n.inbound = netip.AddrPort{} }()
 	var network, source C.uint64_t
 	var kind C.uint
 	buf := n.frameBuffer[:]
@@ -517,7 +581,7 @@ func (n *node) drain(now time.Time, tun tunAddresses, networks []networkConfig, 
 		}
 		if networkFor(networks, src) == id && dst == sourceAddress(l.addresses, src, nextHop(l.routes, src)) &&
 			translateIP(packet, false, tun.address(dst.Is4())) {
-			delete(n.watch.pending, destination{id, nextHop(l.routes, src)})
+			n.observed(now, destination{id, nextHop(l.routes, src)}, uint64(source))
 			write(packet)
 		}
 	}
